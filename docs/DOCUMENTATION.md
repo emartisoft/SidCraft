@@ -239,16 +239,21 @@ bun run typecheck
 ### Linux
 
 - In addition to Rust and Cargo, you need a C compiler, `pkg-config`, ALSA
-  development libraries, and development libraries for the graphical window
-  system.
+  development libraries, development libraries for the graphical window
+  system, and OpenSSL development headers. `reqwest` uses native TLS on Linux,
+  so `openssl-sys` needs the `openssl.pc` file and headers from the OpenSSL
+  development package; having only the OpenSSL runtime installed is not enough.
 - Common Debian/Ubuntu packages:
 
 ```bash
 sudo apt update
 sudo apt install build-essential pkg-config libasound2-dev \
   libx11-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-  libegl1-mesa-dev libgl1-mesa-dev
+  libegl1-mesa-dev libgl1-mesa-dev libssl-dev
 ```
+
+  The OpenSSL development package is `openssl-devel` on Fedora and `openssl`
+  on Arch Linux.
 
 - Then run `cargo build --release` from the repository root.
 
