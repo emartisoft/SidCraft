@@ -7,6 +7,9 @@
 
 //! User configuration persistence.
 
+use crate::engine::dj::{
+    DEFAULT_LANGUAGE, DEFAULT_MUSIC_VOLUME_DURING_TALK, DEFAULT_SPEED, DEFAULT_VOICE,
+};
 use crate::engine::hvsc::{DEFAULT_HVSC_QUERY_URL, DEFAULT_HVSC_URL, normalize_mirror_location};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -31,6 +34,26 @@ fn default_viz_mode() -> String {
 
 const fn default_mini_opacity() -> f32 {
     0.64
+}
+
+const fn default_dj_enabled() -> bool {
+    true
+}
+
+fn default_dj_voice() -> String {
+    DEFAULT_VOICE.to_string()
+}
+
+const fn default_dj_speed() -> f32 {
+    DEFAULT_SPEED
+}
+
+const fn default_dj_music_volume() -> f32 {
+    DEFAULT_MUSIC_VOLUME_DURING_TALK
+}
+
+fn default_dj_language() -> String {
+    DEFAULT_LANGUAGE.to_string()
 }
 
 /// A user-managed HVSC mirror: an HTTP directory root, a `?dir=` lister or a
@@ -139,6 +162,25 @@ pub struct Config {
     /// disables remembering where the full window and mini player were left.
     #[serde(default)]
     pub prefer_wayland: bool,
+    /// Whether the Kokoro DJ announcements are enabled.
+    #[serde(default = "default_dj_enabled")]
+    pub dj_enabled: bool,
+    /// Folder containing the Kokoro-82M model files (`config.json`,
+    /// `kokoro-v1_0.pth` and `voices/*.pt`).
+    #[serde(default)]
+    pub dj_model_path: Option<String>,
+    /// Kokoro voice name used for announcements (for example `af_sarah`).
+    #[serde(default = "default_dj_voice")]
+    pub dj_voice: String,
+    /// Kokoro speaking-rate multiplier.
+    #[serde(default = "default_dj_speed")]
+    pub dj_speed: f32,
+    /// SID volume while the DJ speaks (0.0 - 1.0).
+    #[serde(default = "default_dj_music_volume")]
+    pub dj_music_volume: f32,
+    /// Language code passed to Kokoro's `with_language` (for example `en-us`).
+    #[serde(default = "default_dj_language")]
+    pub dj_language: String,
 }
 
 impl Default for Config {
@@ -167,6 +209,12 @@ impl Default for Config {
             mini_opacity: default_mini_opacity(),
             start_in_mini: false,
             prefer_wayland: false,
+            dj_enabled: default_dj_enabled(),
+            dj_model_path: None,
+            dj_voice: default_dj_voice(),
+            dj_speed: default_dj_speed(),
+            dj_music_volume: default_dj_music_volume(),
+            dj_language: default_dj_language(),
         }
     }
 }
@@ -239,6 +287,15 @@ mod tests {
         assert_eq!(config.hvsc_mirrors[1].location, DEFAULT_HVSC_QUERY_URL);
         assert_eq!(config.active_hvsc_mirror().id, 1);
         assert_eq!(config.active_hvsc_mirror().location, DEFAULT_HVSC_URL);
+    }
+
+    #[test]
+    fn default_dj_settings_match_the_requested_config() {
+        let config = Config::default();
+        assert_eq!(config.dj_voice, "am_santa");
+        assert_eq!(config.dj_speed, 1.0);
+        assert_eq!(config.dj_music_volume, 0.25);
+        assert_eq!(config.dj_language, "en-us");
     }
 
     #[test]

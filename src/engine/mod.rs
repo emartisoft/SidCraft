@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod cia;
 pub mod config;
+pub mod dj;
 pub mod export;
 pub mod hvsc;
 pub mod memory;

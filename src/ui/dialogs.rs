@@ -578,6 +578,169 @@ impl SidcraftApp {
         }
     }
 
+    /// Progress dialog for downloading the Kokoro-82M repository into the
+    /// model folder selected in Settings.
+    pub(super) fn dj_download_window(&mut self, ctx: &egui::Context) {
+        use crate::engine::dj::{MODEL_SOURCE_URL, ModelDownloadProgress, format_download_bytes};
+
+        let t = Tokens::get(ctx);
+        let state = self.dj_download.clone();
+        let (title, finished) = match &state {
+            ModelDownloadProgress::Running { .. } => ("Downloading Kokoro-82M", false),
+            ModelDownloadProgress::Finished { .. } => ("Kokoro-82M download complete", true),
+            ModelDownloadProgress::Error(_) => ("Kokoro-82M download problem", true),
+            ModelDownloadProgress::Idle => return,
+        };
+
+        let mut open = true;
+        let mut acknowledged = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(16)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(430.0);
+                ui.label(
+                    RichText::new("Source")
+                        .font(theme::medium(12.5))
+                        .color(t.text),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(MODEL_SOURCE_URL)
+                            .font(theme::regular(11.0))
+                            .color(t.text_muted),
+                    );
+                    if ui.link("Open").clicked() {
+                        open_url(MODEL_SOURCE_URL);
+                    }
+                });
+                ui.add_space(10.0);
+
+                match &state {
+                    ModelDownloadProgress::Running {
+                        done_files,
+                        total_files,
+                        current_file,
+                        current_url,
+                        failed,
+                        bytes_done,
+                        bytes_total,
+                    } => {
+                        ui.label(
+                            RichText::new(if current_file.is_empty() {
+                                "Reading the repository listing…".to_string()
+                            } else {
+                                format!("Downloading {current_file}")
+                            })
+                            .font(theme::semibold(12.0))
+                            .color(t.text),
+                        );
+                        ui.label(
+                            RichText::new(current_url)
+                                .font(theme::regular(10.5))
+                                .color(t.text_faint),
+                        );
+                        ui.add_space(6.0);
+                        let file_fraction = match bytes_total {
+                            Some(total) if *total > 0 => {
+                                (*bytes_done as f32 / *total as f32).clamp(0.0, 1.0)
+                            }
+                            _ => 0.0,
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(file_fraction)
+                                .show_percentage()
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.label(
+                            RichText::new(match bytes_total {
+                                Some(total) => format!(
+                                    "{} / {}",
+                                    format_download_bytes(*bytes_done),
+                                    format_download_bytes(*total)
+                                ),
+                                None => format!("{} received", format_download_bytes(*bytes_done)),
+                            })
+                            .font(theme::regular(11.0))
+                            .color(t.text_muted),
+                        );
+                        ui.add_space(10.0);
+                        let overall = if *total_files == 0 {
+                            0.0
+                        } else {
+                            (*done_files as f32 / *total_files as f32).clamp(0.0, 1.0)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(overall)
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{done_files} / {total_files} files{}{}",
+                                if *failed > 0 {
+                                    format!(" · {failed} failed")
+                                } else {
+                                    String::new()
+                                },
+                                if *total_files == 0 {
+                                    " · listing files…"
+                                } else {
+                                    ""
+                                }
+                            ))
+                            .font(theme::regular(11.0))
+                            .color(t.text_muted),
+                        );
+                    }
+                    ModelDownloadProgress::Finished { total_files, failed } => {
+                        let detail = if *failed == 0 {
+                            format!("All {total_files} model files are in the selected folder.")
+                        } else {
+                            format!(
+                                "Downloaded {total_files} files; {failed} failed. Check the status bar and retry if needed."
+                            )
+                        };
+                        ui.label(
+                            RichText::new(detail)
+                                .font(theme::regular(12.0))
+                                .color(t.text),
+                        );
+                    }
+                    ModelDownloadProgress::Error(message) => {
+                        ui.label(
+                            RichText::new(message)
+                                .font(theme::regular(12.0))
+                                .color(t.text),
+                        );
+                    }
+                    ModelDownloadProgress::Idle => {}
+                }
+
+                if finished {
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if primary_button(ui, &t, "Ok").clicked() {
+                            acknowledged = true;
+                        }
+                    });
+                }
+            });
+
+        // A running job cannot be dismissed: the dialog reappears until it ends.
+        if acknowledged || (!open && finished) {
+            self.dj_download = ModelDownloadProgress::Idle;
+        }
+    }
+
     pub(super) fn rename_playlist_window(&mut self, ctx: &egui::Context) {
         let t = Tokens::get(ctx);
         let mut open = self.show_rename_playlist;
@@ -776,6 +939,7 @@ impl SidcraftApp {
                         about_license_row(ui, &t, "SidCraft", "GPL-3.0-only");
                         about_license_row(ui, &t, "crabsid (Mikael Lund)", "MIT");
                         about_license_row(ui, &t, "PdfCraft theme tokens", "MIT OR Apache-2.0");
+                        about_license_row(ui, &t, "Kokoro-82M (hexgrad)", "Apache-2.0");
                         about_license_row(ui, &t, "residfp", "GPL-3.0-or-later");
                         ui.add_space(7.0);
                         ui.label(

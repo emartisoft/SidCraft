@@ -160,6 +160,46 @@ Run it with:
 ./target/release/sidcraft
 ```
 
+### DJ announcements (Kokoro TTS)
+
+DJ announcements are part of the regular `sidcraft` build; no extra feature or
+second executable is needed. Shortly after a track starts, the DJ says its title
+and composer over the music without interrupting it. Kokoro starts rendering as
+soon as the track begins, so a long introduction is ready when playback starts;
+the voice plays as soon as the clip is ready. Tracks shorter than 30 seconds are
+not announced.
+
+Choose a model folder in **Settings → DJ announcements** and press **Download**
+to fetch all Kokoro-82M files from
+[`hexgrad/Kokoro-82M`](https://huggingface.co/hexgrad/Kokoro-82M) into that
+folder. The dialog shows the source URL, each file name and both per-file and
+overall progress. A folder must already exist before downloading; otherwise
+SidCraft shows a warning. You can also copy `config.json`, `kokoro-v1_0.pth` and
+the `voices` folder yourself, then keep them together in one directory and leave
+**Enable DJ announcements** checked.
+
+The Settings panel also offers:
+
+- **Voice** — a picker filled from the supported `.pt` files found in
+  `<model folder>/voices` (the usual `am_`, `af_`, `bf_`, `bm_`, `em_`, `ef_`,
+  `jm_`, `jf_`, `im_`, `if_` and `ff_` voice families). Use **Refresh** after
+  copying new files into the folder. **Test** makes the selected voice say
+  “Microphone check, one, two, three. Testing levels now.”; it works even while
+  playback is paused.
+- **Language** — American English, British English, Japanese, Spanish, French
+  or Italian; this is passed to Kokoro's `with_language`.
+- **Speech speed** — the multiplier passed to `with_speed` (0.5×–2×).
+- **Music volume while speaking** — the SID level used under the voice; the
+  music is never paused, only ducked.
+
+Tracks longer than 30 seconds fade out over their last two seconds before
+SidCraft advances to the next subsong or playlist entry. Shorter tracks switch
+without a fade.
+
+The first announcement also loads the model, which takes noticeably longer in a
+debug build. Use a release build for normal playback. The model files are
+licensed under Apache-2.0 by hexgrad; see `licenses/LICENSE-APACHE-2.0-KOKORO.txt`.
+
 ### Windows
 
 - Install Rust with the MSVC toolchain.

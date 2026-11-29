@@ -22,6 +22,7 @@ use eframe::egui::{
 };
 use residfp::ChipModel;
 
+use crate::engine::dj::ModelDownloadProgress;
 use crate::engine::export::ExportFormat;
 use crate::engine::player::{lock_player, try_lock_player};
 use crate::engine::playlist::playlist_display_name;
@@ -39,6 +40,11 @@ mod widgets;
 
 use icons::*;
 use widgets::*;
+
+/// Hugging Face page with the Kokoro-82M model files the DJ needs.
+const KOKORO_MODEL_URL: &str = "https://huggingface.co/hexgrad/Kokoro-82M";
+/// Upstream Kokoro project, linked from the DJ settings for more details.
+const KOKORO_PROJECT_URL: &str = "https://github.com/hexgrad/kokoro";
 
 
 impl eframe::App for SidcraftApp {
@@ -64,7 +70,9 @@ impl eframe::App for SidcraftApp {
         self.handle_async_hvsc();
         self.handle_csdb_async();
         self.handle_playlist_download_progress();
+        self.handle_dj_download_progress();
         self.handle_seek();
+        self.poll_dj();
         self.handle_update_async();
         self.maybe_auto_check_updates();
 
@@ -133,6 +141,9 @@ impl eframe::App for SidcraftApp {
                 self.handle_track_end();
             }
         }
+        // Keep the audio-thread gain in step with the playback clock after any
+        // track transition above, so the fade never lingers into the next tune.
+        self.update_track_fade();
 
         // Resolve the saved system/light/dark preference and accent hue, then
         // install the matching design tokens and egui style for this frame.
@@ -229,6 +240,9 @@ impl eframe::App for SidcraftApp {
         if !matches!(self.playlist_download, PlaylistDownloadProgress::Idle) {
             self.playlist_download_window(ctx);
         }
+        if !matches!(self.dj_download, ModelDownloadProgress::Idle) {
+            self.dj_download_window(ctx);
+        }
 
         // Repaint only as fast as needed: real-time visuals/timing while playing
         // or seeking, a precise wake-up for the inter-track gap, otherwise idle.
@@ -238,6 +252,9 @@ impl eframe::App for SidcraftApp {
         } else if (!self.paused && self.sid_file.name.is_empty() == false) || self.seeking {
             // ~40 FPS for smooth meters, scopes and elapsed time while playing.
             ctx.request_repaint_after(Duration::from_millis(25));
+        } else if self.dj_announce_anim.is_animating() {
+            // Keep the erase/type effect smooth even while the player is paused.
+            ctx.request_repaint_after(Duration::from_millis(25));
         } else if self.hvsc_loading
             || self.csdb_releases.as_ref().is_some_and(|dialog| dialog.loading)
             || self.export_progress.is_some()
@@ -246,6 +263,7 @@ impl eframe::App for SidcraftApp {
                 self.playlist_download,
                 PlaylistDownloadProgress::Running { .. }
             )
+            || matches!(self.dj_download, ModelDownloadProgress::Running { .. })
         {
             // Keep the loading state responsive without running at full rate.
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -1360,6 +1378,9 @@ impl SidcraftApp {
 
         egui::ScrollArea::both()
             .auto_shrink([false, false])
+            .scroll_bar_visibility(
+                egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+            )
             .show(ui, |ui| {
                 let available = ui.available_width();
                 // Leave room for the frame margin and both gutters so the card
@@ -1477,7 +1498,7 @@ impl SidcraftApp {
                                     self.seek_to_fraction(f);
                                 }
                                 // Elapsed and total time sit at the edges, with the
-                                // whole play/pause/stop/next/shuffle/repeat group
+                                // whole play/pause/stop/next/shuffle/repeat/DJ group
                                 // centred between them.
                                 let elapsed_text = format_duration(self.current_elapsed());
                                 let total_text = format_duration(self.song_timeout);
@@ -1492,8 +1513,8 @@ impl SidcraftApp {
                                 const TRANSPORT_GAP: f32 = 8.0;
                                 let group_w = TRANSPORT_SIZE * 3.0
                                     + PLAY_SIZE
-                                    + TOGGLE_SIZE * 2.0
-                                    + TRANSPORT_GAP * 5.0;
+                                    + TOGGLE_SIZE * 3.0
+                                    + TRANSPORT_GAP * 6.0;
 
                                 // A fixed-height row keeps the time labels and the
                                 // transport buttons on the same vertical centre.
@@ -1539,6 +1560,26 @@ impl SidcraftApp {
                                         ui.add_space(TRANSPORT_GAP);
                                         if icon_button_glyph(ui, &t, "repeat", TOGGLE_SIZE, 20.0, 1.9, self.repeat_mode.is_active(), "Repeat").clicked() {
                                             self.toggle_repeat();
+                                        }
+                                        ui.add_space(TRANSPORT_GAP);
+                                        let dj_enabled = self.dj.enabled();
+                                        if icon_button_glyph(
+                                            ui,
+                                            &t,
+                                            if dj_enabled { "megaphone" } else { "megaphone-off" },
+                                            TOGGLE_SIZE,
+                                            20.0,
+                                            1.9,
+                                            dj_enabled,
+                                            if dj_enabled {
+                                                "DJ announcements on — click to disable"
+                                            } else {
+                                                "DJ announcements off — click to enable"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            self.set_dj_enabled(!dj_enabled);
                                         }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             ui.add_sized(
@@ -1695,6 +1736,36 @@ impl SidcraftApp {
                                         self.add_current_to_playlist();
                                     }
                                 });
+
+                                // The last sentence Kokoro rendered is shown only
+                                // when announcements are on and a model folder is
+                                // selected, matching the Settings state. Changing
+                                // the sentence erases the old one backwards and
+                                // types the new one forwards.
+                                let announce_text = self.dj.last_announce().map(str::to_string);
+                                if self.dj.enabled()
+                                    && self.dj.model_path().is_some()
+                                    && announce_text.is_some()
+                                {
+                                    self.dj_announce_anim.update(announce_text.as_deref());
+                                    let shown = self.dj_announce_anim.visible();
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("Last DJ Announce")
+                                            .font(theme::semibold(10.5))
+                                            .color(t.text_faint),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(shown)
+                                                .font(theme::regular(11.5))
+                                                .color(t.text_muted),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else {
+                                    self.dj_announce_anim.reset();
+                                }
                             });
                         })
                         .response;
@@ -1863,21 +1934,21 @@ impl SidcraftApp {
                     {
                         self.confirm_action = Some(ConfirmAction::RemoveTrack);
                     }
-                    let has_selection = self.selected_playlist_idx < track_count;
-                    ui.add_space(6.0);
-                    if icon_button_enabled(
-                        ui,
-                        &t,
-                        "download",
-                        34.0,
-                        false,
-                        has_selection,
-                        "Download selected SID file…",
-                    )
-                    .clicked()
-                        && has_selection
-                    {
-                        self.download_selected_playlist_sid();
+                    let can_download = self.can_download_selected_playlist_sid();
+                    if can_download {
+                        ui.add_space(6.0);
+                        if icon_button(
+                            ui,
+                            &t,
+                            "download",
+                            34.0,
+                            false,
+                            "Download selected SID file…",
+                        )
+                        .clicked()
+                        {
+                            self.download_selected_playlist_sid();
+                        }
                     }
                 });
 
@@ -3143,6 +3214,258 @@ impl SidcraftApp {
                             property_row(ui, &t, "Resampling", &format!("{:?}", self.sampling_method));
                             property_row(ui, &t, "Voices", &self.vu_meter.voice_count().to_string());
                             property_row(ui, &t, "Status", if self.paused { "Paused" } else { "Playing" });
+                        });
+
+                        settings_card(ui, &t, "DJ announcements (Kokoro TTS)", |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "Shortly after a track starts, the DJ says its title and \
+                                     composer over the music. Tracks shorter than 30 seconds \
+                                     are not announced. The SID keeps playing and is only \
+                                     turned down while the voice speaks.",
+                                )
+                                .font(theme::regular(11.5))
+                                .color(t.text_faint),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Download the model files from:")
+                                    .font(theme::regular(11.0))
+                                    .color(t.text_muted),
+                            );
+                            let link = ui
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(KOKORO_MODEL_URL)
+                                            .font(theme::regular(11.0))
+                                            .color(t.accent_text)
+                                            .underline(),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Open in your default browser");
+                            if link.clicked() {
+                                open_url(KOKORO_MODEL_URL);
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "You need config.json, kokoro-v1_0.pth and the voices \
+                                     folder. Once you choose the Kokoro-82M model folder on your \
+                                     computer where the model will be saved, a Download button \
+                                     will appear so you can download the files easily. For more \
+                                     information, see the project repositories:",
+                                )
+                                .font(theme::regular(11.0))
+                                .color(t.text_faint),
+                            );
+                            ui.horizontal(|ui| {
+                                let kokoro_link = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new("Kokoro project")
+                                                .font(theme::regular(11.0))
+                                                .color(t.accent_text)
+                                                .underline(),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if kokoro_link.clicked() {
+                                    open_url(KOKORO_PROJECT_URL);
+                                }
+                                ui.label(RichText::new("·").color(t.text_faint));
+                                let sidcraft_link = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new("SidCraft repository")
+                                                .font(theme::regular(11.0))
+                                                .color(t.accent_text)
+                                                .underline(),
+                                        )
+                                        .sense(Sense::click()),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand);
+                                if sidcraft_link.clicked() {
+                                    open_url(ABOUT_WEBSITE);
+                                }
+                            });
+                            ui.add_space(10.0);
+
+                            let mut enabled = self.dj.enabled();
+                            if ui
+                                .checkbox(&mut enabled, "Enable DJ announcements")
+                                .changed()
+                            {
+                                self.set_dj_enabled(enabled);
+                            }
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("Kokoro-82M model folder")
+                                    .font(theme::medium(12.5))
+                                    .color(t.text),
+                            );
+                            let model_path =
+                                self.dj.model_path().map(|path| path.display().to_string());
+                            ui.horizontal(|ui| {
+                                match &model_path {
+                                    Some(path) => {
+                                        ui.label(
+                                            RichText::new(path)
+                                                .font(theme::regular(11.0))
+                                                .color(t.text_faint),
+                                        );
+                                    }
+                                    None => {
+                                        ui.label(
+                                            RichText::new("Not selected")
+                                                .font(theme::regular(11.0))
+                                                .color(t.text_faint),
+                                        );
+                                    }
+                                }
+                                if secondary_button(ui, &t, "Choose folder…").clicked()
+                                    && let Some(path) = rfd::FileDialog::new().pick_folder()
+                                {
+                                    self.dj.set_model_path(Some(path.clone()));
+                                    self.config.dj_model_path =
+                                        Some(path.to_string_lossy().into_owned());
+                                    self.config.save();
+                                }
+                                if model_path.is_some()
+                                    && secondary_button(ui, &t, "Download")
+                                        .on_hover_text(
+                                            "Download the Kokoro-82M model files into this folder",
+                                        )
+                                        .clicked()
+                                {
+                                    self.download_dj_model();
+                                }
+                                if model_path.is_some()
+                                    && secondary_button(ui, &t, "Clear").clicked()
+                                {
+                                    self.dj.set_model_path(None);
+                                    self.config.dj_model_path = None;
+                                    self.config.save();
+                                }
+                            });
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Voice")
+                                        .font(theme::regular(11.5))
+                                        .color(t.text_muted),
+                                );
+                                let voices = self.dj.voices().to_vec();
+                                let mut voice = self.dj.voice().to_string();
+                                egui::ComboBox::from_id_salt("settings-dj-voice")
+                                    .width(210.0)
+                                    .selected_text(&voice)
+                                    .show_ui(ui, |ui| {
+                                        if voices.is_empty() {
+                                            ui.label("No indexed .pt voices found");
+                                        }
+                                        for name in &voices {
+                                            ui.selectable_value(&mut voice, name.clone(), name);
+                                        }
+                                    });
+                                if secondary_button(ui, &t, "Refresh").clicked() {
+                                    self.dj.refresh_voices();
+                                    voice = self.dj.voice().to_string();
+                                    if voice != self.config.dj_voice {
+                                        self.config.dj_voice = voice.clone();
+                                        self.config.save();
+                                    }
+                                }
+                                if voice != self.dj.voice() {
+                                    self.dj.set_voice(voice.clone());
+                                    self.config.dj_voice = voice;
+                                    self.config.save();
+                                }
+                                let can_test = self.dj.model_path().is_some();
+                                let clicked = ui
+                                    .add_enabled_ui(can_test, |ui| secondary_button(ui, &t, "Test"))
+                                    .inner
+                                    .on_hover_text(if can_test {
+                                        "Hear the selected voice say a short test sentence"
+                                    } else {
+                                        "Choose a Kokoro model folder first"
+                                    })
+                                    .clicked();
+                                if clicked {
+                                    self.dj.test_voice();
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Language")
+                                        .font(theme::regular(11.5))
+                                        .color(t.text_muted),
+                                );
+                                let mut language = self.dj.language().to_string();
+                                let current_label = crate::engine::dj::LANGUAGES
+                                    .iter()
+                                    .find(|(code, _)| code.eq_ignore_ascii_case(&language))
+                                    .map(|(_, label)| (*label).to_string())
+                                    .unwrap_or_else(|| language.clone());
+                                egui::ComboBox::from_id_salt("settings-dj-language")
+                                    .width(210.0)
+                                    .selected_text(&current_label)
+                                    .show_ui(ui, |ui| {
+                                        for (code, label) in crate::engine::dj::LANGUAGES {
+                                            if ui
+                                                .selectable_label(
+                                                    language.eq_ignore_ascii_case(code),
+                                                    *label,
+                                                )
+                                                .clicked()
+                                            {
+                                                language = (*code).to_string();
+                                            }
+                                        }
+                                    });
+                                if language != self.dj.language() {
+                                    self.dj.set_language(language.clone());
+                                    self.config.dj_language = language;
+                                    self.config.save();
+                                }
+                            });
+                            let mut speed = self.dj.speed();
+                            if ui
+                                .add(egui::Slider::new(&mut speed, 0.5..=2.0).text("Speech speed"))
+                                .changed()
+                            {
+                                self.dj.set_speed(speed);
+                                self.config.dj_speed = speed;
+                                self.config.save();
+                            }
+                            let mut volume = self.dj.music_volume();
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut volume, 0.0..=1.0)
+                                        .text("Music volume while speaking"),
+                                )
+                                .changed()
+                            {
+                                self.dj.set_music_volume(volume);
+                                self.config.dj_music_volume = volume;
+                                self.config.save();
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Voice names are read from the voices folder. Only Kokoro \
+                                     voice files with the usual language prefixes are listed.",
+                                )
+                                .font(theme::regular(11.0))
+                                .color(t.text_faint),
+                            );
+                            if let Some(error) = self.dj.last_error() {
+                                ui.label(
+                                    RichText::new(error)
+                                        .font(theme::regular(11.0))
+                                        .color(Color32::from_rgb(0xE0, 0x6C, 0x6C)),
+                                );
+                            }
                         });
 
                         settings_card(ui, &t, "Updates", |ui| {

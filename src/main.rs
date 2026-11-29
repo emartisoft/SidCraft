@@ -18,6 +18,7 @@ use csdb::SidRelease;
 use eframe::egui;
 use engine::audio::AudioOutput;
 use engine::config::Config;
+use engine::dj::ModelDownloadProgress;
 use engine::export::{ExportProgress, ExportSettings};
 use engine::hvsc::{HvscBrowser, HvscCollectionFilter, HvscEntry, normalize_mirror_location};
 use engine::player::{
@@ -30,13 +31,26 @@ use residfp::ChipModel;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use update::ReleaseInfo;
 use visuals::{Spectrogram, Spectrum, VoiceScopes, VuMeter};
+
+/// Tracks longer than 30 seconds fade out over their final two seconds.
+const TRACK_END_FADE_SECS: f32 = 2.0;
+const MIN_FADE_TRACK_SECS: f32 = 30.0;
+
+/// Linear gain for the final mix, from 1.0 down to 0.0 during the fade-out.
+fn track_end_fade(elapsed: Duration, timeout: Duration) -> f32 {
+    if timeout.as_secs_f32() <= MIN_FADE_TRACK_SECS {
+        return 1.0;
+    }
+    let remaining = timeout.saturating_sub(elapsed).as_secs_f32();
+    (remaining / TRACK_END_FADE_SECS).clamp(0.0, 1.0)
+}
 
 /// The primary views of the shell. The Home view is the equivalent of PdfCraft's
 /// Home tab; the rest correspond to a workspace tab and its mode-bar tabs.
@@ -240,6 +254,93 @@ pub struct HvscMirrorEditor {
     pub id: Option<u64>,
     pub name: String,
     pub location: String,
+}
+
+/// Typewriter effect for the player panel's "Last DJ Announce" line.
+///
+/// A new sentence first erases whatever is on screen from the end, then types
+/// itself from the start. The whole transition stays under two seconds.
+pub struct DjAnnounceAnimation {
+    source: Option<String>,
+    previous: String,
+    next: String,
+    started_at: Option<Instant>,
+}
+
+impl Default for DjAnnounceAnimation {
+    fn default() -> Self {
+        Self {
+            source: None,
+            previous: String::new(),
+            next: String::new(),
+            started_at: None,
+        }
+    }
+}
+
+impl DjAnnounceAnimation {
+    const ERASE_SECS: f32 = 0.55;
+    const TYPE_SECS: f32 = 0.85;
+
+    /// Text that should be drawn on this frame.
+    pub fn visible(&self) -> String {
+        let Some(started_at) = self.started_at else {
+            return self.next.clone();
+        };
+        let elapsed = started_at.elapsed().as_secs_f32();
+        let erase_secs = if self.previous.is_empty() {
+            0.0
+        } else {
+            Self::ERASE_SECS
+        };
+        if elapsed < erase_secs {
+            let previous_len = self.previous.chars().count();
+            let progress = (elapsed / erase_secs).clamp(0.0, 1.0);
+            let removed = (progress * previous_len as f32).ceil() as usize;
+            let keep = previous_len.saturating_sub(removed);
+            return self.previous.chars().take(keep).collect();
+        }
+
+        let next_len = self.next.chars().count();
+        let typing = elapsed - erase_secs;
+        if typing < Self::TYPE_SECS {
+            let progress = (typing / Self::TYPE_SECS).clamp(0.0, 1.0);
+            let shown = ((progress * next_len as f32).ceil() as usize).min(next_len);
+            return self.next.chars().take(shown).collect();
+        }
+        self.next.clone()
+    }
+
+    /// Starts a new transition when the announcement text changes.
+    pub fn update(&mut self, source: Option<&str>) {
+        let next = source.map(str::to_string);
+        if next == self.source {
+            return;
+        }
+        let previous = self.visible();
+        self.source = next.clone();
+        self.previous = previous;
+        self.next = next.unwrap_or_default();
+        self.started_at = Some(Instant::now());
+    }
+
+    /// True while the erase/type transition still needs fast repaints.
+    pub fn is_animating(&self) -> bool {
+        let Some(started_at) = self.started_at else {
+            return false;
+        };
+        let duration = if self.previous.is_empty() {
+            Self::TYPE_SECS
+        } else {
+            Self::ERASE_SECS + Self::TYPE_SECS
+        };
+        started_at.elapsed().as_secs_f32() < duration
+    }
+
+    /// Clears the animation while the panel is hidden.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// State behind the "Releases Using This SID" dialog.
@@ -499,6 +600,8 @@ pub struct SidcraftApp {
 
     // Audio stream handle
     _stream: Option<cpal::Stream>,
+    /// Kokoro DJ announcer; enabled by default and driven by Settings.
+    dj: engine::dj::DjController,
 
     // Visuals
     vu_meter: VuMeter,
@@ -544,6 +647,8 @@ pub struct SidcraftApp {
     pub current_source: Option<String>,
     pub volume: Arc<Mutex<f32>>,
     pub muted: Arc<AtomicBool>,
+    /// Gain applied to the final mix during the last two seconds of a long track.
+    track_fade: Arc<AtomicU32>,
 
     // Playlist
     playlist: Playlist,
@@ -573,6 +678,10 @@ pub struct SidcraftApp {
     pub playlist_download: PlaylistDownloadProgress,
     /// Receives updates from the batch download worker while it is running.
     playlist_download_rx: Option<Receiver<PlaylistDownloadMsg>>,
+    /// Progress of the Kokoro-82M model download started from Settings.
+    pub dj_download: ModelDownloadProgress,
+    /// Receives per-file and per-byte progress from the model download worker.
+    dj_download_rx: Option<Receiver<ModelDownloadProgress>>,
 
     // Playback behaviour
     pub shuffle: bool,
@@ -640,6 +749,8 @@ pub struct SidcraftApp {
     pub viz_mode: VizMode,
     /// Last measured height of the player card, used to centre it vertically.
     player_card_height: f32,
+    /// Erase/type animation for the player panel's last announcement.
+    pub dj_announce_anim: DjAnnounceAnimation,
     pub left_open: bool,
     pub right_open: bool,
     /// Frameless compact player; the shell is hidden while it is active.
@@ -837,6 +948,23 @@ impl SidcraftApp {
         let sample_rate = audio.sample_rate;
         let sampling_method = SamplingMethod::ResampleTwoPass;
 
+        // The DJ renderer is independent of the SID emulator: it loads Kokoro
+        // on a worker thread and mixes finished clips into the same cpal
+        // stream.
+        let dj = engine::dj::DjController::new(
+            sample_rate,
+            config.dj_enabled,
+            config
+                .dj_model_path
+                .as_ref()
+                .map(|path| PathBuf::from(path.as_str())),
+            config.dj_voice.clone(),
+            config.dj_speed,
+            config.dj_music_volume,
+            config.dj_language.clone(),
+        );
+        let dj_mixer = dj.mixer();
+
         // The initial playlist entry may be unplayable (RSID needing hardware we
         // don't emulate, broken file, ...). Never abort startup for that: fall
         // back to the silent stub and let `load_sid_direct` below report the
@@ -868,21 +996,31 @@ impl SidcraftApp {
         let player_audio = Arc::clone(&player);
         let volume_state = Arc::new(Mutex::new(1.0f32));
         let muted_state = Arc::new(AtomicBool::new(false));
+        let track_fade = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let vol_handle = Arc::clone(&volume_state);
         let muted_handle = Arc::clone(&muted_state);
+        let fade_handle = Arc::clone(&track_fade);
         let stream = match audio.start(move |data| {
             // Fill the buffer first: `fill_buffer` overwrites every sample, so
             // the gain/mute stage has to run afterwards or it would be lost.
             // Use `try_lock` so a background seek/load never blocks the OS audio thread.
+            let mut paused = true;
             if let Some(mut p) = try_lock_player(&player_audio) {
+                paused = p.is_paused();
                 p.fill_buffer(data);
             } else {
                 data.fill(0.0);
             }
+            // Mix the DJ voice over the music. The mixer also ducks the SID
+            // output while it speaks, so the tune keeps playing underneath.
+            if let Ok(mut mixer) = dj_mixer.try_lock() {
+                mixer.mix(data, paused);
+            }
+            let fade = f32::from_bits(fade_handle.load(Ordering::Relaxed));
             let vol = if muted_handle.load(Ordering::SeqCst) {
                 0.0
             } else {
-                *vol_handle.lock().unwrap_or_else(|e| e.into_inner())
+                *vol_handle.lock().unwrap_or_else(|e| e.into_inner()) * fade
             };
             if vol != 1.0 {
                 for s in data.iter_mut() {
@@ -939,6 +1077,7 @@ impl SidcraftApp {
             sampling_method,
             ekv_filter,
             _stream: stream,
+            dj,
             vu_meter: VuMeter::with_voice_count(sid_count * 3),
             voice_scopes: VoiceScopes::with_voice_count(sid_count * 3),
             spectrum: Spectrum::new(),
@@ -966,6 +1105,7 @@ impl SidcraftApp {
             current_source: None,
             volume: Arc::clone(&volume_state),
             muted: Arc::clone(&muted_state),
+            track_fade,
             playlist,
             playlist_path,
             selected_playlist_idx: 0,
@@ -985,6 +1125,8 @@ impl SidcraftApp {
             confirm_action: None,
             playlist_download: PlaylistDownloadProgress::Idle,
             playlist_download_rx: None,
+            dj_download: ModelDownloadProgress::Idle,
+            dj_download_rx: None,
             shuffle: false,
             repeat_mode: RepeatMode::Off,
             hvsc_browser,
@@ -1029,6 +1171,7 @@ impl SidcraftApp {
             last_window_alpha: None,
             viz_mode: VizMode::from_config(&config.viz_mode),
             player_card_height: 520.0,
+            dj_announce_anim: DjAnnounceAnimation::default(),
             left_open: config.left_panel,
             right_open: config.right_panel,
             mini_mode: false,
@@ -1304,6 +1447,7 @@ impl SidcraftApp {
     pub fn load_sid_direct(&mut self, sid: SidFile, song: Option<u16>, source: Option<String>) {
         self.current_source = source;
         self.cancel_seek();
+        self.dj.stop();
         let subsong = song.unwrap_or(sid.start_song);
         let chip_override = self.chip_models.first().copied();
 
@@ -1330,6 +1474,7 @@ impl SidcraftApp {
                 // crabsid uses); fall back to the fixed playtime for unknown tunes.
                 let duration = self.hvsc_browser.song_duration(&sid.md5, subsong);
                 self.song_timeout = duration.unwrap_or(self.default_timeout);
+                self.reset_track_fade();
 
                 self.chip_models = lock_player(&self.player).chip_models().to_vec();
                 let sid_count = self.chip_models.len();
@@ -1346,6 +1491,11 @@ impl SidcraftApp {
                 self.envelope_curves.clear();
                 self.set_status(format!("Playing: {}", sid.name));
                 self.sid_file = sid;
+                self.dj.announce(
+                    &self.sid_file.name,
+                    &self.sid_file.author,
+                    self.song_timeout,
+                );
                 self.export_settings.subsong = subsong;
                 self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
                 self.export_settings.ekv_filter = self.ekv_filter;
@@ -1378,6 +1528,7 @@ impl SidcraftApp {
 
     pub fn stop_playback(&mut self) {
         self.cancel_seek();
+        self.dj.stop();
         {
             let mut p = lock_player(&self.player);
             if !p.is_paused() {
@@ -1386,6 +1537,7 @@ impl SidcraftApp {
         }
         self.paused = true;
         self.song_elapsed = Duration::ZERO;
+        self.reset_track_fade();
         self.set_status("Playback stopped");
     }
 
@@ -1408,9 +1560,15 @@ impl SidcraftApp {
                 .hvsc_browser
                 .song_duration(md5, song)
                 .unwrap_or(self.default_timeout);
+            self.reset_track_fade();
             self.export_settings.subsong = song;
             self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
             self.set_status(format!("Subsong: {}/{}", song, self.total_songs));
+            self.dj.announce(
+                &self.sid_file.name,
+                &self.sid_file.author,
+                self.song_timeout,
+            );
         }
     }
 
@@ -1484,9 +1642,11 @@ impl SidcraftApp {
         }
         if !self.playlist.is_empty() {
             // 1 second silence between playlist track transitions.
+            self.dj.stop();
             self.track_gap_until = Some(Instant::now() + Duration::from_secs(1));
             self.paused = true;
             self.song_elapsed = self.song_timeout;
+            self.update_track_fade();
             {
                 let mut p = lock_player(&self.player);
                 if !p.is_paused() {
@@ -1558,6 +1718,19 @@ impl SidcraftApp {
             RepeatMode::Off => RepeatMode::One,
             RepeatMode::One => RepeatMode::Off,
         };
+    }
+
+    /// Enables or disables DJ announcements from either the transport row or
+    /// Settings, keeping the controller and the persisted preference in sync.
+    pub fn set_dj_enabled(&mut self, enabled: bool) {
+        self.dj.set_enabled(enabled);
+        self.config.dj_enabled = enabled;
+        self.config.save();
+        self.set_status(if enabled {
+            "DJ announcements enabled"
+        } else {
+            "DJ announcements disabled"
+        });
     }
 
     pub fn open_file_dialog(&mut self) {
@@ -2126,6 +2299,19 @@ impl SidcraftApp {
         )
     }
 
+    /// Whether the selected playlist entry can be fetched from a remote mirror.
+    pub fn can_download_selected_playlist_sid(&self) -> bool {
+        self.playlist
+            .entries
+            .get(self.selected_playlist_idx)
+            .is_some_and(|entry| {
+                sid_source_is_from_hvsc_mirror(
+                    Some(entry.source.as_str()),
+                    &self.hvsc_browser.base_url,
+                )
+            })
+    }
+
     /// Saves the currently playing SID file, including when it came from HVSC.
     pub fn download_current_sid(&mut self) {
         let Some(source) = self.current_source.clone() else {
@@ -2268,6 +2454,102 @@ impl SidcraftApp {
             } else {
                 self.playlist_download = PlaylistDownloadProgress::Idle;
             }
+        }
+    }
+
+    /// Downloads the Kokoro-82M repository into the folder chosen in Settings.
+    ///
+    /// The folder is validated before spawning a worker; a missing folder is
+    /// reported through the dialog instead of starting a doomed download.
+    pub fn download_dj_model(&mut self) {
+        if matches!(self.dj_download, ModelDownloadProgress::Running { .. }) {
+            return;
+        }
+        let Some(folder) = self.dj.model_path().map(|path| path.to_path_buf()) else {
+            let message = "Choose a model folder before downloading.";
+            self.set_status(format!("Kokoro download: {message}"));
+            self.dj_download = ModelDownloadProgress::Error(message.into());
+            return;
+        };
+        if let Err(error) = engine::dj::validate_model_folder(&folder) {
+            self.set_status(format!("Kokoro download: {error}"));
+            self.dj_download = ModelDownloadProgress::Error(error);
+            return;
+        }
+
+        let (tx, rx) = channel();
+        self.dj_download_rx = Some(rx);
+        self.dj_download = ModelDownloadProgress::Running {
+            done_files: 0,
+            total_files: 0,
+            current_file: String::new(),
+            current_url: engine::dj::MODEL_SOURCE_URL.to_string(),
+            failed: 0,
+            bytes_done: 0,
+            bytes_total: None,
+        };
+        self.set_status(format!("Downloading Kokoro-82M to {}…", folder.display()));
+
+        std::thread::spawn(move || {
+            if let Err(error) = engine::dj::download_model_folder(&folder, |event| {
+                let _ = tx.send(event);
+            }) {
+                let _ = tx.send(ModelDownloadProgress::Error(error));
+            }
+        });
+    }
+
+    /// Drains model download events so the Settings dialog can show live bars.
+    fn handle_dj_download_progress(&mut self) {
+        let Some(rx) = self.dj_download_rx.as_ref() else {
+            return;
+        };
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(event @ ModelDownloadProgress::Running { .. }) => {
+                    self.dj_download = event;
+                }
+                Ok(ModelDownloadProgress::Finished {
+                    total_files,
+                    failed,
+                }) => {
+                    self.dj_download_rx = None;
+                    self.dj_download = ModelDownloadProgress::Finished {
+                        total_files,
+                        failed,
+                    };
+                    if failed == 0 {
+                        self.set_status(format!(
+                            "Kokoro-82M download complete: {total_files} files."
+                        ));
+                    } else {
+                        self.set_status(format!(
+                            "Kokoro-82M download finished: {total_files} files, {failed} failed."
+                        ));
+                    }
+                    return;
+                }
+                Ok(ModelDownloadProgress::Error(message)) => {
+                    self.dj_download_rx = None;
+                    self.dj_download = ModelDownloadProgress::Error(message.clone());
+                    self.set_status(format!("Kokoro download failed: {message}"));
+                    return;
+                }
+                Ok(ModelDownloadProgress::Idle) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.dj_download_rx = None;
+            self.dj_download = ModelDownloadProgress::Error(
+                "The Kokoro download worker stopped unexpectedly.".into(),
+            );
+            self.set_status("Kokoro download failed: the worker stopped unexpectedly.");
         }
     }
 
@@ -3132,6 +3414,16 @@ impl SidcraftApp {
         }
     }
 
+    /// Refreshes the fade-out gain from the playback clock once per UI frame.
+    fn update_track_fade(&self) {
+        let gain = track_end_fade(self.current_elapsed(), self.song_timeout);
+        self.track_fade.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    fn reset_track_fade(&self) {
+        self.track_fade.store(1.0f32.to_bits(), Ordering::Relaxed);
+    }
+
     /// Seek to a fraction of the current song's length.
     ///
     /// The SID has no random access, so seeking restarts the current subsong and
@@ -3144,6 +3436,7 @@ impl SidcraftApp {
         let target_duration = Duration::from_secs_f32(target);
         let song = self.current_song;
         let was_paused = self.paused;
+        self.dj.stop();
 
         // Abandon any seek still running and start a fresh generation.
         self.seek_cancel.store(true, Ordering::SeqCst);
@@ -3172,6 +3465,7 @@ impl SidcraftApp {
         self.seek_target = target_duration;
         self.song_elapsed = target_duration;
         self.song_resumed_at = Instant::now();
+        self.reset_track_fade();
         let secs = target as u64;
         self.set_status(format!("Seeking to {:02}:{:02}…", secs / 60, secs % 60));
     }
@@ -3192,6 +3486,7 @@ impl SidcraftApp {
                 self.song_elapsed = target;
                 self.song_resumed_at = Instant::now();
                 self.seeking = false;
+                self.reset_track_fade();
                 let secs = target.as_secs();
                 let stamp = format!("{:02}:{:02}", secs / 60, secs % 60);
                 if self.paused {
@@ -3200,6 +3495,16 @@ impl SidcraftApp {
                     self.set_status(format!("Playing from {stamp}"));
                 }
             }
+        }
+    }
+
+    /// Collects finished Kokoro renders and starts each announcement shortly
+    /// after playback begins, as soon as the synthesized clip is ready.
+    pub fn poll_dj(&mut self) {
+        let playback_active = !self.paused && !self.seeking;
+        self.dj.poll(playback_active);
+        if let Some(message) = self.dj.take_status() {
+            self.set_status(message);
         }
     }
 
@@ -3681,10 +3986,11 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        hvsc_sid_path, playlist_rows_for_query, playlist_search_indices, sid_download_filename,
-        sid_source_is_from_hvsc_mirror,
+        DjAnnounceAnimation, hvsc_sid_path, playlist_rows_for_query, playlist_search_indices,
+        sid_download_filename, sid_source_is_from_hvsc_mirror, track_end_fade,
     };
     use crate::engine::playlist::{PlaylistEntry, fetch_sid_bytes};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn download_filename_is_safe_and_keeps_sid_extension() {
@@ -3692,6 +3998,49 @@ mod tests {
         assert_eq!(sid_download_filename("A/B\\C.sid"), "A_B_C.sid");
         assert_eq!(sid_download_filename(" Tune. "), "Tune.sid");
         assert_eq!(sid_download_filename(""), "tune.sid");
+    }
+
+    #[test]
+    fn dj_announce_animation_erases_then_types() {
+        let mut anim = DjAnnounceAnimation::default();
+        anim.update(Some("Old announcement"));
+        assert!(anim.is_animating());
+        assert!(anim.visible().len() <= 1, "{}", anim.visible());
+
+        anim.started_at = Some(Instant::now() - Duration::from_millis(1500));
+        assert_eq!(anim.visible(), "Old announcement");
+        assert!(!anim.is_animating());
+
+        anim.update(Some("New"));
+        assert_eq!(anim.previous, "Old announcement");
+        assert_eq!(anim.next, "New");
+
+        anim.started_at = Some(Instant::now() - Duration::from_millis(275));
+        let erasing = anim.visible();
+        assert!(erasing.starts_with("Old "), "{erasing}");
+        assert!(erasing.len() < "Old announcement".len(), "{erasing}");
+
+        anim.started_at = Some(Instant::now() - Duration::from_millis(700));
+        let typing = anim.visible();
+        assert!(typing.starts_with('N'), "{typing}");
+        assert!(typing.len() <= "New".len(), "{typing}");
+
+        anim.started_at = Some(Instant::now() - Duration::from_millis(1500));
+        assert_eq!(anim.visible(), "New");
+    }
+
+    #[test]
+    fn dj_announce_animation_completes_within_two_seconds() {
+        let mut anim = DjAnnounceAnimation::default();
+        anim.update(Some(
+            "Microphone check, one, two, three. Testing levels now.",
+        ));
+        anim.started_at = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(
+            anim.visible(),
+            "Microphone check, one, two, three. Testing levels now."
+        );
+        assert!(DjAnnounceAnimation::ERASE_SECS + DjAnnounceAnimation::TYPE_SECS <= 2.0);
     }
 
     #[test]
@@ -3828,5 +4177,31 @@ mod tests {
         assert_eq!(fetch_sid_bytes(&path_string).unwrap(), bytes);
         assert_eq!(fetch_sid_bytes(&format!("file://{path_string}")).unwrap(), bytes);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn track_end_fade_skips_short_tracks() {
+        use std::time::Duration;
+        assert_eq!(
+            track_end_fade(Duration::from_secs(29), Duration::from_secs(30)),
+            1.0
+        );
+        assert_eq!(
+            track_end_fade(Duration::from_secs(28), Duration::from_secs(29)),
+            1.0
+        );
+        assert_eq!(
+            track_end_fade(Duration::from_secs(2), Duration::from_secs(31)),
+            1.0
+        );
+    }
+
+    #[test]
+    fn track_end_fade_ramps_down_over_the_final_two_seconds() {
+        use std::time::Duration;
+        let timeout = Duration::from_secs(40);
+        assert!((track_end_fade(Duration::from_secs(38), timeout) - 1.0).abs() < 1e-6);
+        assert!((track_end_fade(Duration::from_secs(39), timeout) - 0.5).abs() < 1e-6);
+        assert_eq!(track_end_fade(Duration::from_secs(41), timeout), 0.0);
     }
 }

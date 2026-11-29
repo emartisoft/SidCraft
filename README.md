@@ -14,6 +14,7 @@ SidCraft is a Rust-based desktop player for Commodore 64 SID music files in PSID
 - Choose from eight visualisations: envelope, VU meter, spectrum, spectrogram, oscilloscope, piano roll, filter, and ADSR.
 - Use a frameless mini player (Ctrl+M) with transport controls, a progress bar, and a compact visualisation. Resize it, adjust its opacity, or set it to start on launch.
 - Export tunes to WAV, FLAC, or MP3, with control over duration, fade-out, sample rate, and gain. Mute individual voices.
+- DJ announcements with Kokoro-82M: shortly after a track starts, the DJ says its title and composer over the uninterrupted music (tracks under 30 seconds are skipped). Kokoro starts rendering as soon as the track begins, and the voice plays as soon as it is ready. Tracks longer than 30 seconds fade out over their final two seconds before advancing. Choose the model folder, voice, language, speed and music ducking level in Settings; the model files can be downloaded into that folder from the Settings panel.
 - Check for updates from GitHub, automatically or on demand. Updates are verified with SHA-256 before installation.
 - Choose system, light, or dark theme.
 
@@ -26,12 +27,12 @@ FFmpeg requirements and build instructions for Windows, Linux and macOS.
 
 ## License
 
-SidCraft is licensed under the GNU General Public License v3.0 only. See [LICENSE](LICENSE) for the full text.
+SidCraft is licensed under the GNU General Public License v3.0 only. See [LICENSE](LICENSE) for the full text. The Kokoro-82M model files used by the DJ announcements are licensed separately under Apache-2.0 by hexgrad; see [licenses/LICENSE-APACHE-2.0-KOKORO.txt](licenses/LICENSE-APACHE-2.0-KOKORO.txt).
 
 ## Acknowledgements and third-party code
 
-**crabsid** — The `src/engine/` directory (excluding `export.rs`) contains files derived from [crabsid](https://github.com/mlund/crabsid) by Mikael Lund, which are licensed under the MIT License. These files retain their original copyright notices, and those that were modified are additionally marked as derived from crabsid. The original MIT license text is included in [licenses/MIT-crabsid.txt](licenses/MIT-crabsid.txt).
+**crabsid** — The `src/engine/` directory (excluding `export.rs` and  `dj.rs`) contains files derived from [crabsid](https://github.com/mlund/crabsid) by Mikael Lund, which are licensed under the MIT License. These files retain their original copyright notices, and those that were modified are additionally marked as derived from crabsid. The original MIT license text is included in [licenses/MIT-crabsid.txt](licenses/MIT-crabsid.txt).
 
-**PdfCraft** — `src/theme.rs` contains design tokens derived from [PdfCraft](https://github.com/storytold/pdfcraft) (crate `ui-egui`, file `src/theme.rs`), Copyright (c) 2026 ArtCraft Team and the PdfCraft contributors, licensed MIT OR Apache-2.0. The MIT option is elected so the derived code can be combined into this GPL-3.0-only work. `src/ui.rs` and `src/main.rs` only follow PdfCraft's shell layout grammar and contain no copied code. The licence texts are included in [licenses/LICENSE-PDFCRAFT-MIT.txt](licenses/LICENSE-PDFCRAFT-MIT.txt) and [licenses/LICENSE-PDFCRAFT-APACHE-2.0.txt](licenses/LICENSE-PDFCRAFT-APACHE-2.0.txt).
+**PdfCraft** — `src/theme.rs` contains design tokens derived from [PdfCraft](https://github.com/storytold/pdfcraft) (crate `ui-egui`, file `src/theme.rs`), Copyright (c) 2026 ArtCraft Team and the PdfCraft contributors, licensed MIT OR Apache-2.0. The MIT option is elected so the derived code can be combined into this GPL-3.0-only work. `src/ui/*.rs` and `src/main.rs` only follow PdfCraft's shell layout grammar and contain no copied code. The licence texts are included in [licenses/LICENSE-PDFCRAFT-MIT.txt](licenses/LICENSE-PDFCRAFT-MIT.txt) and [licenses/LICENSE-PDFCRAFT-APACHE-2.0.txt](licenses/LICENSE-PDFCRAFT-APACHE-2.0.txt).
 
 **Full list:** [licenses/ATTRIBUTION.md](licenses/ATTRIBUTION.md)

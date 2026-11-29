@@ -62,7 +62,7 @@ function appImageArch(): string {
 function artifactName(version: string): string {
   switch (process.platform) {
     case "win32":
-      return `SidCraft-${version}-windows-x86_64.zip`;
+      return `SidCraft-${version}-windows-${appImageArch()}.zip`;
     case "linux":
       return `SidCraft-${version}-linux-${appImageArch()}.AppImage`;
     case "darwin":

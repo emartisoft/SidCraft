@@ -507,6 +507,39 @@ pub(super) fn paint_icon(painter: &egui::Painter, rect: Rect, name: &str, color:
                 line(pos2(body.right(), y), pos2(body.right() + s * 0.08, y));
             }
         }
+        "megaphone" | "megaphone-off" => {
+            // Flared horn plus a small handle; the off variant adds a slash.
+            poly(vec![
+                pos2(r.left() + s * 0.10, c.y - s * 0.12),
+                pos2(r.right() - s * 0.18, c.y - s * 0.34),
+                pos2(r.right() - s * 0.18, c.y + s * 0.34),
+                pos2(r.left() + s * 0.10, c.y + s * 0.12),
+            ]);
+            line(
+                pos2(r.left() + s * 0.26, c.y + s * 0.14),
+                pos2(r.left() + s * 0.20, r.bottom() - s * 0.04),
+            );
+            line(
+                pos2(r.left() + s * 0.40, c.y + s * 0.18),
+                pos2(r.left() + s * 0.34, r.bottom() - s * 0.04),
+            );
+            if name == "megaphone" {
+                painter.add(egui::Shape::line(
+                    vec![
+                        pos2(r.right() - s * 0.08, c.y - s * 0.18),
+                        pos2(r.right() - s * 0.02, c.y - s * 0.08),
+                        pos2(r.right() - s * 0.02, c.y + s * 0.08),
+                        pos2(r.right() - s * 0.08, c.y + s * 0.18),
+                    ],
+                    stroke,
+                ));
+            } else {
+                line(
+                    pos2(r.left() + s * 0.08, r.bottom() - s * 0.08),
+                    pos2(r.right() - s * 0.02, r.top() + s * 0.08),
+                );
+            }
+        }
         "speaker" => {
             poly(vec![
                 pos2(r.left() + s * 0.14, c.y - s * 0.16),
