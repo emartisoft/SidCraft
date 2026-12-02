@@ -30,8 +30,8 @@ use crate::engine::sid_file::SidFile;
 use crate::theme::{self, AccentColor, ThemeKind, ThemePreference, Tokens};
 use crate::visuals::SPECTROGRAM_COLUMNS;
 use crate::{
-    ConfirmAction, ExportJob, ExportTab, PlaylistDownloadProgress, SidcraftApp, UpdatePhase, View,
-    VizMode, playlist_rows_for_query,
+    ConfirmAction, ConnectTab, ExportJob, ExportTab, PlaylistDownloadProgress, SidcraftApp,
+    UpdatePhase, View, VizMode, detect_lan_ip, playlist_rows_for_query,
 };
 
 mod dialogs;
@@ -76,8 +76,10 @@ impl eframe::App for SidcraftApp {
         self.handle_hvsc_download_progress();
         self.handle_seek();
         self.poll_dj();
+        self.handle_remote_commands();
         self.handle_update_async();
         self.maybe_auto_check_updates();
+        self.sync_network_state();
 
         // Pull the emulated voice state once per frame for the meters and scopes.
         // `try_lock` matters while a seek is fast-forwarding in the background:
@@ -603,7 +605,7 @@ impl SidcraftApp {
                     );
                     ui.add_space(10.0);
 
-                    for view in [View::Player, View::Playlist, View::Hvsc, View::RandomList, View::Export, View::Settings] {
+                    for view in [View::Player, View::Playlist, View::Hvsc, View::RandomList, View::Export, View::Connect, View::Settings] {
                         if mode_tab(ui, &t, view.label(), self.view == view).clicked() {
                             self.view = view;
                         }
@@ -748,6 +750,7 @@ impl SidcraftApp {
                 View::Hvsc,
                 View::RandomList,
                 View::Export,
+                View::Connect,
                 View::Settings,
             ] {
                 if ui
@@ -882,6 +885,9 @@ impl SidcraftApp {
                         if tool_row(ui, &t, "save", "Export", "Render to WAV, FLAC or MP3", self.view == View::Export).clicked() {
                             self.view = View::Export;
                         }
+                        if tool_row(ui, &t, "wifi", "Connect", "LAN stream & remote control", self.view == View::Connect).clicked() {
+                            self.view = View::Connect;
+                        }
                         if tool_row(ui, &t, "gear", "Settings", "Appearance, audio and emulation", self.view == View::Settings).clicked() {
                             self.view = View::Settings;
                         }
@@ -997,6 +1003,9 @@ impl SidcraftApp {
                     }
                     if icon_button(ui, &t, "save", 34.0, self.view == View::Export, "Export").clicked() {
                         self.view = View::Export;
+                    }
+                    if icon_button(ui, &t, "wifi", 34.0, self.view == View::Connect, "Connect").clicked() {
+                        self.view = View::Connect;
                     }
                     if icon_button(ui, &t, "gear", 34.0, self.view == View::Settings, "Settings").clicked() {
                         self.view = View::Settings;
@@ -1224,6 +1233,7 @@ impl SidcraftApp {
                 View::Hvsc => self.hvsc_view(ui),
                 View::RandomList => self.random_list_view(ui),
                 View::Export => self.export_view(ui),
+                View::Connect => self.connect_view(ui),
                 View::Settings => self.settings_view(ui),
             });
     }
@@ -1323,6 +1333,7 @@ impl SidcraftApp {
                                 (View::Hvsc, "globe", "HVSC browser", "Search the High Voltage SID Collection"),
                                 (View::RandomList, "shuffle", "Random List", "Build a random playlist from HVSC"),
                                 (View::Export, "save", "Export", "Render to WAV, FLAC or MP3"),
+                                (View::Connect, "wifi", "Connect", "LAN stream & remote control"),
                                 (View::Settings, "gear", "Settings", "Theme, emulation and visualiser"),
                             ];
                             for (view, icon, title, blurb) in cards {
@@ -3233,6 +3244,292 @@ impl SidcraftApp {
             });
     }
 
+    fn connect_view(&mut self, ui: &mut egui::Ui) {
+        let t = Tokens::get(ui.ctx());
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 32,
+                        right: 32,
+                        top: 26,
+                        bottom: 26,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Connect")
+                                        .font(theme::semibold(22.0))
+                                        .color(t.text),
+                                );
+                                ui.label(
+                                    RichText::new("Access live LAN audio streaming and WebSocket remote control from other devices.")
+                                        .font(theme::regular(13.0))
+                                        .color(t.text_muted),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Refresh IP").clicked() {
+                                    self.lan_ip = detect_lan_ip();
+                                    self.qr_stream_tex = None;
+                                    self.qr_control_tex = None;
+                                }
+                                ui.label(
+                                    RichText::new(format!("LAN IP: {}", self.lan_ip))
+                                        .font(theme::mono(12.5))
+                                        .color(t.text_muted),
+                                );
+                            });
+                        });
+
+                        ui.add_space(16.0);
+
+                        // Tabs: Stream | Control
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if mode_tab(
+                                ui,
+                                &t,
+                                "Stream",
+                                self.connect_tab == ConnectTab::Stream,
+                            )
+                            .clicked()
+                            {
+                                self.connect_tab = ConnectTab::Stream;
+                            }
+                            if mode_tab(
+                                ui,
+                                &t,
+                                "Control",
+                                self.connect_tab == ConnectTab::Control,
+                            )
+                            .clicked()
+                            {
+                                self.connect_tab = ConnectTab::Control;
+                            }
+                        });
+
+                        ui.add_space(14.0);
+
+                        let stream_url = format!("http://{}:{}/stream", self.lan_ip, self.stream_port);
+                        let pcm_url = format!("http://{}:{}/pcm", self.lan_ip, self.stream_port);
+                        let control_url = format!("http://{}:{}/", self.lan_ip, self.control_port);
+                        let ctx = ui.ctx().clone();
+
+                        egui::Frame::NONE
+                            .fill(t.panel)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(20))
+                            .show(ui, |ui| match self.connect_tab {
+                                ConnectTab::Stream => {
+                                    ui.label(
+                                        RichText::new("Live Audio Stream (LAN)")
+                                            .font(theme::semibold(16.0))
+                                            .color(t.text),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Streams real-time 44.1 kHz, 16-bit stereo PCM audio from SidCraft to other devices on your local network. \
+                                             Open the WAV stream URL in any web browser or media player (such as VLC), or use the raw PCM endpoint with ffplay.",
+                                        )
+                                        .font(theme::regular(13.0))
+                                        .color(t.text_muted),
+                                    );
+                                    ui.add_space(16.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(340.0);
+                                            ui.label(
+                                                RichText::new("WAV Stream URL (Browser / VLC)")
+                                                    .font(theme::medium(12.5))
+                                                    .color(t.text),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                let mut url_buf = stream_url.clone();
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut url_buf)
+                                                        .font(theme::mono(12.5))
+                                                        .desired_width(300.0),
+                                                );
+                                                if ui.button("Copy").clicked() {
+                                                    ui.ctx().copy_text(stream_url.clone());
+                                                    self.set_status("Stream URL copied");
+                                                }
+                                            });
+
+                                            ui.add_space(12.0);
+                                            ui.label(
+                                                RichText::new("Raw PCM URL (ffplay / Custom Clients)")
+                                                    .font(theme::medium(12.5))
+                                                    .color(t.text),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                let mut pcm_buf = pcm_url.clone();
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut pcm_buf)
+                                                        .font(theme::mono(12.5))
+                                                        .desired_width(300.0),
+                                                );
+                                                if ui.button("Copy").clicked() {
+                                                    ui.ctx().copy_text(pcm_url.clone());
+                                                    self.set_status("PCM URL copied");
+                                                }
+                                            });
+
+                                            ui.add_space(12.0);
+                                            let ffplay_cmd = format!(
+                                                "ffplay -f s16le -ar 44100 -ch_layout stereo \"{pcm_url}\""
+                                            );
+                                            ui.label(
+                                                RichText::new("How to play with ffplay:")
+                                                    .font(theme::medium(12.0))
+                                                    .color(t.text_muted),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                let mut cmd_buf = ffplay_cmd.clone();
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut cmd_buf)
+                                                        .font(theme::mono(11.5))
+                                                        .desired_width(300.0),
+                                                );
+                                                if ui.button("Copy").clicked() {
+                                                    ui.ctx().copy_text(ffplay_cmd);
+                                                    self.set_status("ffplay command copied");
+                                                }
+                                            });
+                                        });
+
+                                        ui.add_space(24.0);
+
+                                        ui.vertical_centered(|ui| {
+                                            if let Some(tex) = qr_texture_for_url(
+                                                &ctx,
+                                                &mut self.qr_stream_tex,
+                                                &stream_url,
+                                                "qr-stream",
+                                            ) {
+                                                egui::Frame::NONE
+                                                    .fill(Color32::WHITE)
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(Margin::same(8))
+                                                    .show(ui, |ui| {
+                                                        ui.image(egui::load::SizedTexture::new(
+                                                            tex.id(),
+                                                            vec2(170.0, 170.0),
+                                                        ));
+                                                    });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Scan to open /stream")
+                                                        .font(theme::regular(11.5))
+                                                        .color(t.text_faint),
+                                                );
+                                            }
+                                        });
+                                    });
+                                }
+                                ConnectTab::Control => {
+                                    ui.label(
+                                        RichText::new("WebSocket Remote Control")
+                                            .font(theme::semibold(16.0))
+                                            .color(t.text),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Control SidCraft wirelessly from your phone, tablet, or another PC on the same local network. \
+                                             Scan the QR code or open the URL below in any modern browser to play/pause, switch tracks, adjust volume, seek, and change playlists in real time.",
+                                        )
+                                        .font(theme::regular(13.0))
+                                        .color(t.text_muted),
+                                    );
+                                    ui.add_space(16.0);
+
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.set_min_width(340.0);
+                                            ui.label(
+                                                RichText::new("Remote Control URL")
+                                                    .font(theme::medium(12.5))
+                                                    .color(t.text),
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                let mut ctrl_buf = control_url.clone();
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut ctrl_buf)
+                                                        .font(theme::mono(12.5))
+                                                        .desired_width(300.0),
+                                                );
+                                                if ui.button("Copy").clicked() {
+                                                    ui.ctx().copy_text(control_url.clone());
+                                                    self.set_status("Control URL copied");
+                                                }
+                                            });
+
+                                            ui.add_space(14.0);
+                                            ui.label(
+                                                RichText::new("How to use:")
+                                                    .font(theme::medium(12.5))
+                                                    .color(t.text),
+                                            );
+                                            ui.add_space(4.0);
+                                            for tip in [
+                                                "1. Ensure your phone or device is on the same Wi-Fi / LAN.",
+                                                "2. Scan the QR code or type the URL into your browser.",
+                                                "3. Track info, composer, DJ status, and playlists sync live.",
+                                            ] {
+                                                ui.label(
+                                                    RichText::new(tip)
+                                                        .font(theme::regular(12.5))
+                                                        .color(t.text_muted),
+                                                );
+                                            }
+                                        });
+
+                                        ui.add_space(24.0);
+
+                                        ui.vertical_centered(|ui| {
+                                            if let Some(tex) = qr_texture_for_url(
+                                                &ctx,
+                                                &mut self.qr_control_tex,
+                                                &control_url,
+                                                "qr-control",
+                                            ) {
+                                                egui::Frame::NONE
+                                                    .fill(Color32::WHITE)
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .inner_margin(Margin::same(8))
+                                                    .show(ui, |ui| {
+                                                        ui.image(egui::load::SizedTexture::new(
+                                                            tex.id(),
+                                                            vec2(170.0, 170.0),
+                                                        ));
+                                                    });
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Scan to open Remote Control")
+                                                        .font(theme::regular(11.5))
+                                                        .color(t.text_faint),
+                                                );
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                    });
+            });
+    }
+
     fn settings_view(&mut self, ui: &mut egui::Ui) {
         let t = Tokens::get(ui.ctx());
         egui::ScrollArea::vertical()
@@ -3873,5 +4170,38 @@ impl SidcraftApp {
 }
 
 // ── reusable widgets ────────────────────────────────────────────────────────
+
+/// Generates or returns a cached crisp `egui::TextureHandle` for a QR code.
+fn qr_texture_for_url(
+    ctx: &egui::Context,
+    cache: &mut Option<(String, egui::TextureHandle)>,
+    url: &str,
+    name: &str,
+) -> Option<egui::TextureHandle> {
+    if let Some((cached_url, tex)) = cache.as_ref() {
+        if cached_url == url {
+            return Some(tex.clone());
+        }
+    }
+    let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    let width = code.width();
+    let quiet = 2usize;
+    let total = width + quiet * 2;
+    let mut pixels = vec![Color32::WHITE; total * total];
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] == qrcode::Color::Dark {
+                pixels[(y + quiet) * total + (x + quiet)] = Color32::BLACK;
+            }
+        }
+    }
+    let image = egui::ColorImage {
+        size: [total, total],
+        pixels,
+    };
+    let tex = ctx.load_texture(name, image, egui::TextureOptions::NEAREST);
+    *cache = Some((url.to_string(), tex.clone()));
+    Some(tex)
+}
 
 

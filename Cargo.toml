@@ -38,6 +38,18 @@ sevenz-rust2 = { version = "0.20", default-features = false, features = [
     "ppmd",
     "util",
 ] }
+# HTTP/WebSocket servers and async runtime for LAN audio streaming & remote control.
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-stream = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+subtle = "2"
+ipnet = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+mdns-sd = "0.13"
+qrcode = { version = "0.14", default-features = false }
 
 # Embeds icon/sidcraft.ico into the Windows executable so Explorer, the task
 # bar and Alt+Tab show the application icon.

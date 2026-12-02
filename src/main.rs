@@ -4,10 +4,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app_icon;
+mod audio;
+mod config;
+mod control;
 mod csdb;
 mod engine;
 mod favourites;
+mod player;
 mod startup;
+mod stream;
 mod theme;
 mod ui;
 mod update;
@@ -64,7 +69,15 @@ pub enum View {
     Hvsc,
     RandomList,
     Export,
+    Connect,
     Settings,
+}
+
+/// Active tab inside the `Connect` panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectTab {
+    Stream,
+    Control,
 }
 
 impl View {
@@ -76,6 +89,7 @@ impl View {
             Self::Hvsc => "HVSC",
             Self::RandomList => "Random List",
             Self::Export => "Export",
+            Self::Connect => "Connect",
             Self::Settings => "Settings",
         }
     }
@@ -88,6 +102,7 @@ impl View {
             Self::Hvsc => "globe",
             Self::RandomList => "shuffle",
             Self::Export => "save",
+            Self::Connect => "wifi",
             Self::Settings => "gear",
         }
     }
@@ -100,6 +115,7 @@ impl View {
             Self::Hvsc => "Search and browse the High Voltage SID Collection",
             Self::RandomList => "Build a random playlist from HVSC collections",
             Self::Export => "Render a tune, SID file or playlist to WAV, FLAC or MP3",
+            Self::Connect => "LAN audio stream and remote control URLs",
             Self::Settings => "Appearance, audio and emulation",
         }
     }
@@ -893,6 +909,31 @@ pub struct SidcraftApp {
     pub export_playlist_error: Option<String>,
     /// Receives per-track progress while an export job runs.
     export_job_rx: Option<Receiver<ExportMsg>>,
+    /// Network player handle for WebSocket remote control & state sync.
+    player_handle: player::PlayerHandle,
+    /// Connect panel state: ports, detected LAN IP, active tab, and cached QR textures.
+    pub stream_port: u16,
+    pub control_port: u16,
+    pub connect_tab: ConnectTab,
+    pub lan_ip: String,
+    pub qr_stream_tex: Option<(String, egui::TextureHandle)>,
+    pub qr_control_tex: Option<(String, egui::TextureHandle)>,
+}
+
+/// Detects the primary local LAN IPv4 address using a non-sending UDP socket
+/// connect probe, falling back to `127.0.0.1` when offline.
+pub fn detect_lan_ip() -> String {
+    if let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if socket.connect("8.8.8.8:80").is_ok() {
+            if let Ok(addr) = socket.local_addr() {
+                let ip = addr.ip();
+                if !ip.is_loopback() && !ip.is_unspecified() {
+                    return ip.to_string();
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
 }
 
 fn default_playlist_path() -> PathBuf {
@@ -978,12 +1019,20 @@ impl SidcraftApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(transparent));
     }
 
-    pub fn new(cc: &eframe::CreationContext<'_>, startup_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        startup_path: Option<PathBuf>,
+        audio_broadcast: audio::mixer::AudioBroadcast,
+        player_handle: player::PlayerHandle,
+        stream_port: u16,
+        control_port: u16,
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
         // Keep the full shell's title bar opaque on macOS. The viewport itself
         // stays transparent so the frameless mini player can still fade.
         #[cfg(target_os = "macos")]
         Self::set_macos_window_transparency(&ctx, false);
+        player_handle.set_egui_ctx(ctx.clone());
         startup::set_wakeup(move || ctx.request_repaint());
         let config = Config::load();
         let active_mirror_location = config.active_hvsc_mirror().location.clone();
@@ -1104,6 +1153,8 @@ impl SidcraftApp {
         let vol_handle = Arc::clone(&volume_state);
         let muted_handle = Arc::clone(&muted_state);
         let fade_handle = Arc::clone(&track_fade);
+        let voice_active_audio = Arc::clone(&player_handle.voice_active);
+        let mut pcm_mixer = audio_broadcast.create_mixer(sample_rate);
         let stream = match audio.start(move |data| {
             // Fill the buffer first: `fill_buffer` overwrites every sample, so
             // the gain/mute stage has to run afterwards or it would be lost.
@@ -1117,9 +1168,12 @@ impl SidcraftApp {
             }
             // Mix the DJ voice over the music. The mixer also ducks the SID
             // output while it speaks, so the tune keeps playing underneath.
+            let mut speaking = false;
             if let Ok(mut mixer) = dj_mixer.try_lock() {
                 mixer.mix(data, paused);
+                speaking = mixer.is_speaking();
             }
+            voice_active_audio.store(speaking, Ordering::Relaxed);
             let fade = f32::from_bits(fade_handle.load(Ordering::Relaxed));
             let vol = if muted_handle.load(Ordering::SeqCst) {
                 0.0
@@ -1131,6 +1185,8 @@ impl SidcraftApp {
                     *s *= vol;
                 }
             }
+            // Broadcast mixed stereo s16le PCM to HTTP stream listeners without blocking.
+            pcm_mixer.push_mono(data);
         }) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -1313,6 +1369,13 @@ impl SidcraftApp {
             export_playlist_entries: Vec::new(),
             export_playlist_error: None,
             export_job_rx: None,
+            player_handle,
+            stream_port,
+            control_port,
+            connect_tab: ConnectTab::Stream,
+            lan_ip: detect_lan_ip(),
+            qr_stream_tex: None,
+            qr_control_tex: None,
         };
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1936,6 +1999,110 @@ impl SidcraftApp {
         } else if self.current_song > 1 {
             self.change_subsong(self.current_song - 1);
         }
+    }
+
+    /// Executes any pending remote-control commands received over WebSocket.
+    pub fn handle_remote_commands(&mut self) {
+        let cmds = self.player_handle.drain_commands();
+        for cmd in cmds {
+            match cmd {
+                player::PlayerCommand::Play => {
+                    if self.paused {
+                        self.toggle_pause();
+                    }
+                }
+                player::PlayerCommand::Pause => {
+                    if !self.paused {
+                        self.toggle_pause();
+                    }
+                }
+                player::PlayerCommand::Toggle => {
+                    self.toggle_pause();
+                }
+                player::PlayerCommand::Next => {
+                    self.next_track();
+                }
+                player::PlayerCommand::Prev => {
+                    self.prev_track();
+                }
+                player::PlayerCommand::Seek { seconds } => {
+                    let total = self.song_timeout.as_secs_f32().max(1.0);
+                    self.seek_to_fraction((seconds / total).clamp(0.0, 1.0));
+                }
+                player::PlayerCommand::SetVolume { level } => {
+                    let clamped = level.clamp(0.0, 1.0);
+                    if let Ok(mut v) = self.volume.lock() {
+                        *v = clamped;
+                    }
+                    if clamped > 0.0 {
+                        self.muted.store(false, Ordering::SeqCst);
+                    }
+                }
+                player::PlayerCommand::LoadPlaylist { name } => {
+                    self.refresh_playlist_files();
+                    if let Some(path) = self
+                        .playlist_files
+                        .iter()
+                        .find(|p| {
+                            playlist::playlist_display_name(p).eq_ignore_ascii_case(&name)
+                                || p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.eq_ignore_ascii_case(&name))
+                        })
+                        .cloned()
+                    {
+                        self.switch_playlist(path);
+                    } else {
+                        tracing::warn!(playlist = %name, "Requested playlist not found");
+                    }
+                }
+                player::PlayerCommand::PlayIndex { index } => {
+                    self.play_playlist_index(index);
+                }
+            }
+        }
+    }
+
+    /// Publishes the latest playback metadata into `PlayerHandle` so the 250 ms
+    /// `PlayerCore` loop can broadcast accurate `PlayerState` updates.
+    pub fn sync_network_state(&self) {
+        let vol = if self.muted.load(Ordering::Relaxed) {
+            0.0
+        } else {
+            self.volume.lock().map(|v| *v).unwrap_or(1.0)
+        };
+        let track_title = if !self.sid_file.name.is_empty() {
+            self.sid_file.name.clone()
+        } else if let Some(entry) = self.playlist.entries.get(self.selected_playlist_idx) {
+            entry.display_name.clone()
+        } else {
+            String::new()
+        };
+        let tracks = self
+            .playlist
+            .entries
+            .iter()
+            .map(|e| e.display_name.clone())
+            .collect();
+        let playlists = self
+            .playlist_files
+            .iter()
+            .map(|p| playlist::playlist_display_name(p))
+            .collect();
+
+        self.player_handle.update_snapshot(player::PlaybackSnapshot {
+            playing: !self.paused,
+            track_title,
+            track_author: self.sid_file.author.clone(),
+            track_index: self.selected_playlist_idx,
+            playlist: playlist::playlist_display_name(&self.playlist_path),
+            song_elapsed: self.song_elapsed,
+            song_resumed_at: self.song_resumed_at,
+            duration_secs: self.song_timeout.as_secs_f32(),
+            volume: vol,
+            tracks,
+            playlists,
+        });
     }
 
     /// Picks a pseudo-random playlist index different from `exclude`.
@@ -4574,6 +4741,25 @@ pub(crate) fn x11_display_available() -> bool {
 }
 
 fn main() -> eframe::Result<()> {
+    // Initialize structured logging for network servers and player core.
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .try_init();
+
+    let server_config = match config::ServerConfig::from_cli() {
+        Ok(cfg) => Arc::new(cfg),
+        Err(msg) => {
+            // clap prints --help / --version via Error::to_string()
+            eprintln!("{msg}");
+            if msg.contains("Usage:") || msg.starts_with("sidcraft ") {
+                std::process::exit(0);
+            }
+            std::process::exit(1);
+        }
+    };
+
     // Must run before the window is created so the task bar button picks up
     // the right identity and icon.
     app_icon::set_app_user_model_id();
@@ -4588,7 +4774,7 @@ fn main() -> eframe::Result<()> {
     // On macOS the file from Finder arrives as an AppleEvent after launch;
     // the other platforms pass it on the command line.
     startup::install_open_handler();
-    let startup_path = startup::from_args();
+    let startup_path = server_config.file.clone().or_else(startup::from_args);
 
     // Opening another file while SidCraft runs hands it to the existing
     // window instead of starting a second instance and a second audio stream.
@@ -4599,6 +4785,81 @@ fn main() -> eframe::Result<()> {
     // A Windows self-update renames the old executable and leaves it behind;
     // remove it now that the new build is running.
     update::cleanup_previous_install();
+
+    // Start the tokio runtime and bind both HTTP servers before opening the GUI
+    // so port conflicts fail immediately with a clear message.
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Failed to start async runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let audio_broadcast = audio::mixer::AudioBroadcast::channel();
+    let voice_active = Arc::new(AtomicBool::new(false));
+    let (player_handle, player_core) =
+        player::PlayerHandle::new(audio_broadcast.listeners(), voice_active);
+
+    let (stream_listener, control_listener) = match rt.block_on(async {
+        let s = stream::bind_stream_listener(&server_config).await?;
+        let c = control::bind_control_listener(&server_config).await?;
+        Ok::<_, String>((s, c))
+    }) {
+        Ok(listeners) => listeners,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+
+    if let Some(ref token) = server_config.token {
+        println!("Using configured access token.");
+        println!(
+            "Audio Stream: http://{}/stream?token={}",
+            server_config.stream_addr, token
+        );
+        println!(
+            "Raw PCM:      http://{}/pcm?token={}",
+            server_config.stream_addr, token
+        );
+        println!(
+            "Control UI:   http://{}/?token={}",
+            server_config.control_addr, token
+        );
+    } else {
+        println!("Audio Stream: http://{}/stream", server_config.stream_addr);
+        println!("Raw PCM:      http://{}/pcm", server_config.stream_addr);
+        println!("Control UI:   http://{}/", server_config.control_addr);
+    }
+
+    rt.spawn(player_core.run());
+
+    {
+        let bcast = audio_broadcast.clone();
+        let cfg = Arc::clone(&server_config);
+        rt.spawn(async move {
+            if let Err(e) = stream::serve_stream(stream_listener, bcast, cfg).await {
+                tracing::error!("{e}");
+            }
+        });
+    }
+
+    {
+        let ph = player_handle.clone();
+        let cfg = Arc::clone(&server_config);
+        rt.spawn(async move {
+            if let Err(e) = control::serve_control(control_listener, ph, cfg).await {
+                tracing::error!("{e}");
+            }
+        });
+    }
+
+    let _mdns_daemon = config::start_mdns(&server_config);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("SidCraft")
@@ -4633,11 +4894,26 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let stream_port = server_config.stream_addr.port();
+    let control_port = server_config.control_addr.port();
+    let res = eframe::run_native(
         "SidCraft",
         native_options,
-        Box::new(move |cc| Ok(Box::new(SidcraftApp::new(cc, startup_path)))),
-    )
+        Box::new(move |cc| {
+            Ok(Box::new(SidcraftApp::new(
+                cc,
+                startup_path,
+                audio_broadcast,
+                player_handle,
+                stream_port,
+                control_port,
+            )))
+        }),
+    );
+
+    drop(_mdns_daemon);
+    rt.shutdown_timeout(Duration::from_secs(1));
+    res
 }
 
 #[cfg(test)]

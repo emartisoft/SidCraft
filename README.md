@@ -14,6 +14,8 @@ SidCraft is a Rust-based desktop player for Commodore 64 SID music files in PSID
 - Choose from eight visualisations: envelope, VU meter, spectrum, spectrogram, oscilloscope, piano roll, filter, and ADSR.
 - Use a frameless mini player (Ctrl+M) with transport controls, a progress bar, and a compact visualisation. Resize it, adjust its opacity, or set it to start on launch.
 - Export tunes to WAV, FLAC, or MP3, with control over duration, fade-out, sample rate, and gain. Mute individual voices.
+- Streams real-time 44.1 kHz, 16-bit stereo PCM audio from SidCraft to other devices on your local network. Open the WAV stream URL in any web browser or media player (such as VLC), or use the raw PCM endpoint with ffplay.
+- Control SidCraft wirelessly from any phone or browser on the same LAN using the built-in WebSocket remote control interface (port `8580`), showing live track and composer info, DJ announcement status, and playlists. The **Connect** panel displays your detected LAN URLs and QR codes for instant access to both the stream and remote control.
 - DJ announcements with Kokoro-82M: shortly after a track starts, the DJ says its title and composer over the uninterrupted music (tracks under 30 seconds are skipped). Kokoro starts rendering as soon as the track begins, and the voice plays as soon as it is ready. Tracks longer than 30 seconds fade out over their final two seconds before advancing. Choose the model folder, voice, language, speed and music ducking level in Settings; the model files can be downloaded into that folder from the Settings panel.
 - Check for updates from GitHub, automatically or on demand. Updates are verified with SHA-256 before installation.
 - Choose system, light, or dark theme.

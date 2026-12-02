@@ -206,6 +206,19 @@ pub(super) fn paint_icon(painter: &egui::Painter, rect: Rect, name: &str, color:
                 stroke,
             ));
         }
+        "wifi" | "connect" => {
+            let base = pos2(c.x, r.bottom() - s * 0.22);
+            painter.circle_filled(base, s * 0.08, color);
+            for radius in [s * 0.24, s * 0.42] {
+                let pts: Vec<Pos2> = (-3..=3)
+                    .map(|i| {
+                        let angle = -std::f32::consts::FRAC_PI_2 + (i as f32) * 0.25;
+                        pos2(base.x + angle.cos() * radius, base.y + angle.sin() * radius)
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(pts, stroke));
+            }
+        }
         "gear" | "settings" => {
             painter.circle_stroke(c, s * 0.25, stroke);
             for i in 0..8 {

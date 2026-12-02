@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SidCraft Remote Control</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --card: #181c26;
+    --border: #2a3142;
+    --text: #e6e9f0;
+    --muted: #8b93a7;
+    --accent: #5b8cff;
+    --accent-hover: #7aa2ff;
+    --ok: #3ddc97;
+    --warn: #ffb454;
+    --err: #ff5c77;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    display: flex;
+    justify-content: center;
+  }
+  .app {
+    width: 100%;
+    max-width: 640px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 1.1rem;
+    letter-spacing: 0.3px;
+  }
+  .badges {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    font-size: 0.82rem;
+  }
+  .badge {
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: #222736;
+    border: 1px solid var(--border);
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--err);
+  }
+  .dot.connected { background: var(--ok); }
+  .badge.voice-active {
+    color: var(--warn);
+    border-color: rgba(255, 180, 84, 0.5);
+    background: rgba(255, 180, 84, 0.12);
+  }
+  .track-title {
+    font-size: 1.25rem;
+    font-weight: 600;
+    margin: 4px 0 2px;
+    word-break: break-word;
+  }
+  .track-author {
+    font-size: 0.9rem;
+    color: var(--muted);
+    margin: 0 0 12px;
+    min-height: 1.1em;
+    word-break: break-word;
+  }
+  .progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .progress-bar {
+    width: 100%;
+    height: 10px;
+    background: #252b3b;
+    border-radius: 999px;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    transition: width 0.2s linear;
+  }
+  .time-row {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.82rem;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .controls {
+    display: flex;
+    gap: 10px;
+    justify-content: center;
+    margin: 14px 0 8px;
+    flex-wrap: wrap;
+  }
+  button {
+    background: #242a3a;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 14px;
+    font-size: 0.95rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button svg {
+    width: 20px;
+    height: 20px;
+    fill: currentColor;
+    display: block;
+  }
+  button:hover { background: #2d3549; border-color: var(--accent); }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+    min-width: 64px;
+  }
+  button.primary:hover { background: var(--accent-hover); }
+  .volume-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-top: 10px;
+  }
+  .volume-row label { font-size: 0.9rem; color: var(--muted); min-width: 58px; }
+  input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
+  .vol-val { font-size: 0.85rem; color: var(--muted); width: 42px; text-align: right; font-variant-numeric: tabular-nums; }
+  .playlist-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  select, input[type="text"] {
+    background: #12151e;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 0.9rem;
+  }
+  .track-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    max-height: 320px;
+    overflow-y: auto;
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .track-list::-webkit-scrollbar {
+    display: none;
+  }
+  .track-item {
+    padding: 9px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    font-size: 0.92rem;
+    border: 1px solid transparent;
+  }
+  .track-item:hover { background: #222736; }
+  .track-item.active {
+    background: rgba(91, 140, 255, 0.16);
+    border-color: rgba(91, 140, 255, 0.45);
+    color: #fff;
+    font-weight: 600;
+  }
+  .track-num { color: var(--muted); font-size: 0.8rem; min-width: 26px; font-variant-numeric: tabular-nums; }
+  .token-box {
+    display: none;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  .token-box.visible { display: flex; }
+  .token-box input { flex: 1; min-width: 180px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="card header">
+    <div class="brand">SidCraft Remote</div>
+    <div class="badges">
+      <span class="badge"><span id="connDot" class="dot"></span><span id="connText">Connecting...</span></span>
+      <span class="badge">Listeners: <strong id="listenersCount">0</strong></span>
+      <span id="voiceBadge" class="badge" style="display:none;">DJ Announcement</span>
+    </div>
+  </div>
+
+  <div id="tokenCard" class="card token-box">
+    <span style="font-size:0.88rem;color:var(--muted);">Token required:</span>
+    <input id="tokenInput" type="text" placeholder="Paste access token">
+    <button id="tokenSaveBtn">Connect</button>
+  </div>
+
+  <div class="card">
+    <div style="font-size:0.8rem;color:var(--muted);">Now Playing</div>
+    <div id="trackTitle" class="track-title">—</div>
+    <div id="trackAuthor" class="track-author"></div>
+
+    <div class="progress-wrap">
+      <div id="progressBar" class="progress-bar" title="Click to seek">
+        <div id="progressFill" class="progress-fill"></div>
+      </div>
+      <div class="time-row">
+        <span id="posTime">00:00</span>
+        <span id="durTime">00:00</span>
+      </div>
+    </div>
+
+    <div class="controls">
+      <button id="prevBtn" title="Previous Track" aria-label="Previous Track">
+        <svg viewBox="0 0 24 24"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+      </button>
+      <button id="playBtn" title="Play" aria-label="Play">
+        <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+      </button>
+      <button id="toggleBtn" class="primary" title="Play / Pause" aria-label="Play / Pause">
+        <svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+      </button>
+      <button id="pauseBtn" title="Pause" aria-label="Pause">
+        <svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
+      </button>
+      <button id="nextBtn" title="Next Track" aria-label="Next Track">
+        <svg viewBox="0 0 24 24"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+      </button>
+    </div>
+
+    <div class="volume-row">
+      <label for="volSlider">Volume</label>
+      <input id="volSlider" type="range" min="0" max="1" step="0.01" value="1">
+      <span id="volVal" class="vol-val">100%</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="playlist-header">
+      <strong>Playlist</strong>
+      <select id="playlistSelect"></select>
+    </div>
+    <ul id="trackList" class="track-list"></ul>
+  </div>
+</div>
+
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  let token = params.get("token") || "";
+  let ws = null;
+  let reconnectTimer = null;
+  let currentState = null;
+
+  const connDot = document.getElementById("connDot");
+  const connText = document.getElementById("connText");
+  const listenersCount = document.getElementById("listenersCount");
+  const voiceBadge = document.getElementById("voiceBadge");
+  const tokenCard = document.getElementById("tokenCard");
+  const tokenInput = document.getElementById("tokenInput");
+  const tokenSaveBtn = document.getElementById("tokenSaveBtn");
+  const trackTitle = document.getElementById("trackTitle");
+  const trackAuthor = document.getElementById("trackAuthor");
+  const progressBar = document.getElementById("progressBar");
+  const progressFill = document.getElementById("progressFill");
+  const posTime = document.getElementById("posTime");
+  const durTime = document.getElementById("durTime");
+  const prevBtn = document.getElementById("prevBtn");
+  const playBtn = document.getElementById("playBtn");
+  const toggleBtn = document.getElementById("toggleBtn");
+  const pauseBtn = document.getElementById("pauseBtn");
+  const nextBtn = document.getElementById("nextBtn");
+  const volSlider = document.getElementById("volSlider");
+  const volVal = document.getElementById("volVal");
+  const playlistSelect = document.getElementById("playlistSelect");
+  const trackList = document.getElementById("trackList");
+
+  function fmtTime(sec) {
+    if (!Number.isFinite(sec) || sec < 0) sec = 0;
+    const s = Math.floor(sec);
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+  }
+
+  function setConnected(ok, label) {
+    connDot.classList.toggle("connected", ok);
+    connText.textContent = label;
+  }
+
+  function sendCmd(payload) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }
+
+  const PLAY_SVG = '<svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>';
+  const PAUSE_SVG = '<svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>';
+
+  function renderState(s) {
+    currentState = s;
+    trackTitle.textContent = (s.track_title || "No track loaded").replace(/\.sid$/i, "");
+    trackAuthor.textContent = s.track_author || "";
+    listenersCount.textContent = String(s.listeners ?? 0);
+    voiceBadge.style.display = s.voice_active ? "inline-flex" : "none";
+    voiceBadge.classList.toggle("voice-active", Boolean(s.voice_active));
+
+    toggleBtn.innerHTML = s.playing ? PAUSE_SVG : PLAY_SVG;
+    toggleBtn.setAttribute("aria-label", s.playing ? "Pause" : "Play");
+    toggleBtn.title = s.playing ? "Pause" : "Play";
+
+    const dur = s.duration_secs > 0 ? s.duration_secs : 0;
+    const pos = Math.min(s.position_secs || 0, dur || s.position_secs || 0);
+    posTime.textContent = fmtTime(pos);
+    durTime.textContent = fmtTime(dur);
+    const pct = dur > 0 ? Math.max(0, Math.min(100, (pos / dur) * 100)) : 0;
+    progressFill.style.width = pct.toFixed(1) + "%";
+
+    const vol = Number.isFinite(s.volume) ? s.volume : 1;
+    if (document.activeElement !== volSlider) {
+      volSlider.value = vol.toFixed(2);
+    }
+    volVal.textContent = Math.round(vol * 100) + "%";
+
+    // Update playlist selector
+    if (Array.isArray(s.playlists)) {
+      const existing = Array.from(playlistSelect.options).map(o => o.value);
+      if (JSON.stringify(existing) !== JSON.stringify(s.playlists)) {
+        playlistSelect.innerHTML = "";
+        s.playlists.forEach(name => {
+          const opt = document.createElement("option");
+          opt.value = name;
+          opt.textContent = name;
+          playlistSelect.appendChild(opt);
+        });
+      }
+      if (s.playlist && playlistSelect.value !== s.playlist) {
+        playlistSelect.value = s.playlist;
+      }
+    }
+
+    // Update track list
+    if (Array.isArray(s.tracks)) {
+      trackList.innerHTML = "";
+      s.tracks.forEach((title, idx) => {
+        const li = document.createElement("li");
+        li.className = "track-item" + (idx === s.track_index ? " active" : "");
+        const num = document.createElement("span");
+        num.className = "track-num";
+        num.textContent = String(idx + 1).padStart(2, "0");
+        const name = document.createElement("span");
+        name.textContent = String(title).replace(/\.sid$/i, "");
+        li.appendChild(num);
+        li.appendChild(name);
+        li.addEventListener("click", () => sendCmd({ cmd: "play_index", index: idx }));
+        trackList.appendChild(li);
+      });
+    }
+  }
+
+  function connect() {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    tokenCard.classList.remove("visible");
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    const qs = token ? "?token=" + encodeURIComponent(token) : "";
+    const url = proto + "//" + location.host + "/ws" + qs;
+    setConnected(false, "Connecting...");
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      setConnected(true, "Connected");
+    };
+
+    ws.onmessage = (ev) => {
+      try {
+        const state = JSON.parse(ev.data);
+        renderState(state);
+      } catch (e) {
+        console.warn("Invalid state JSON", e);
+      }
+    };
+
+    ws.onclose = () => {
+      setConnected(false, "Disconnected — reconnecting...");
+      reconnectTimer = setTimeout(connect, 2000);
+    };
+
+    ws.onerror = () => {
+      if (ws) ws.close();
+    };
+  }
+
+  tokenSaveBtn.addEventListener("click", () => {
+    const val = tokenInput.value.trim();
+    if (val) {
+      token = val;
+      const u = new URL(location.href);
+      u.searchParams.set("token", token);
+      history.replaceState(null, "", u.toString());
+      connect();
+    }
+  });
+
+  playBtn.addEventListener("click", () => sendCmd({ cmd: "play" }));
+  pauseBtn.addEventListener("click", () => sendCmd({ cmd: "pause" }));
+  toggleBtn.addEventListener("click", () => sendCmd({ cmd: "toggle" }));
+  nextBtn.addEventListener("click", () => sendCmd({ cmd: "next" }));
+  prevBtn.addEventListener("click", () => sendCmd({ cmd: "prev" }));
+
+  volSlider.addEventListener("input", () => {
+    const level = parseFloat(volSlider.value);
+    volVal.textContent = Math.round(level * 100) + "%";
+    sendCmd({ cmd: "set_volume", level });
+  });
+
+  progressBar.addEventListener("click", (ev) => {
+    if (!currentState || !currentState.duration_secs) return;
+    const rect = progressBar.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+    sendCmd({ cmd: "seek", seconds: frac * currentState.duration_secs });
+  });
+
+  playlistSelect.addEventListener("change", () => {
+    if (playlistSelect.value) {
+      sendCmd({ cmd: "load_playlist", name: playlistSelect.value });
+    }
+  });
+
+  connect();
+})();
+</script>
+</body>
+</html>
