@@ -741,6 +741,201 @@ impl SidcraftApp {
         }
     }
 
+    /// Progress dialog for downloading and extracting the full HVSC archive.
+    pub(super) fn hvsc_download_window(&mut self, ctx: &egui::Context) {
+        use crate::engine::dj::format_download_bytes;
+        use crate::engine::hvsc::{HVSC_DOWNLOAD_BASE, HvscDownloadProgress};
+
+        let t = Tokens::get(ctx);
+        let state = self.hvsc_download.clone();
+        let (title, finished) = match &state {
+            HvscDownloadProgress::Resolving { .. } => ("Preparing HVSC download", false),
+            HvscDownloadProgress::Downloading { .. } => ("Downloading HVSC", false),
+            HvscDownloadProgress::Extracting { .. } => ("Extracting HVSC", false),
+            HvscDownloadProgress::Finished { .. } => ("HVSC download complete", true),
+            HvscDownloadProgress::Error(_) => ("HVSC download problem", true),
+            HvscDownloadProgress::Idle => return,
+        };
+
+        let mut open = true;
+        let mut acknowledged = false;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(16)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(450.0);
+                ui.label(
+                    RichText::new("Source")
+                        .font(theme::medium(12.5))
+                        .color(t.text),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(HVSC_DOWNLOAD_BASE)
+                            .font(theme::regular(11.0))
+                            .color(t.text_muted),
+                    );
+                    if ui.link("Open").clicked() {
+                        open_url(HVSC_DOWNLOAD_BASE);
+                    }
+                });
+                ui.add_space(10.0);
+
+                match &state {
+                    HvscDownloadProgress::Resolving { source } => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Reading the HVSC release number from {source}…"
+                            ))
+                            .font(theme::regular(12.0))
+                            .color(t.text),
+                        );
+                    }
+                    HvscDownloadProgress::Downloading {
+                        release,
+                        url,
+                        bytes_done,
+                        bytes_total,
+                    } => {
+                        ui.label(
+                            RichText::new(format!("Downloading HVSC #{release}"))
+                                .font(theme::semibold(12.0))
+                                .color(t.text),
+                        );
+                        ui.label(
+                            RichText::new(url)
+                                .font(theme::regular(10.5))
+                                .color(t.text_faint),
+                        );
+                        ui.add_space(6.0);
+                        let fraction = match bytes_total {
+                            Some(total) if *total > 0 => {
+                                (*bytes_done as f32 / *total as f32).clamp(0.0, 1.0)
+                            }
+                            _ => 0.0,
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .show_percentage()
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.label(
+                            RichText::new(match bytes_total {
+                                Some(total) => format!(
+                                    "{} / {}",
+                                    format_download_bytes(*bytes_done),
+                                    format_download_bytes(*total)
+                                ),
+                                None => format!(
+                                    "{} received",
+                                    format_download_bytes(*bytes_done)
+                                ),
+                            })
+                            .font(theme::regular(11.0))
+                            .color(t.text_muted),
+                        );
+                    }
+                    HvscDownloadProgress::Extracting {
+                        release,
+                        entries_done,
+                        entries_total,
+                        current,
+                    } => {
+                        ui.label(
+                            RichText::new(format!("Extracting HVSC #{release}"))
+                                .font(theme::semibold(12.0))
+                                .color(t.text),
+                        );
+                        ui.label(
+                            RichText::new(if current.is_empty() {
+                                "Reading the archive…".to_string()
+                            } else {
+                                format!("Unpacking {current}")
+                            })
+                            .font(theme::regular(10.5))
+                            .color(t.text_faint),
+                        );
+                        ui.add_space(6.0);
+                        let fraction = if *entries_total == 0 {
+                            0.0
+                        } else {
+                            (*entries_done as f32 / *entries_total as f32).clamp(0.0, 1.0)
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .show_percentage()
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{entries_done} / {entries_total} archive entries"
+                            ))
+                            .font(theme::regular(11.0))
+                            .color(t.text_muted),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "The C64Music folder will be added as the active HVSC mirror when extraction finishes.",
+                            )
+                            .font(theme::regular(11.0))
+                            .color(t.text_faint),
+                        );
+                    }
+                    HvscDownloadProgress::Finished { release, root } => {
+                        ui.label(
+                            RichText::new(format!("HVSC #{release} is ready."))
+                                .font(theme::regular(12.0))
+                                .color(t.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("C64Music folder: {}", root.display()))
+                                .font(theme::regular(11.0))
+                                .color(t.text_muted),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "It was added as the active HVSC mirror, so browsing, search and playlist entries can use it immediately.",
+                            )
+                            .font(theme::regular(11.0))
+                            .color(t.text_faint),
+                        );
+                    }
+                    HvscDownloadProgress::Error(message) => {
+                        ui.label(
+                            RichText::new(message)
+                                .font(theme::regular(12.0))
+                                .color(t.text),
+                        );
+                    }
+                    HvscDownloadProgress::Idle => {}
+                }
+
+                if finished {
+                    ui.add_space(12.0);
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        if primary_button(ui, &t, "Ok").clicked() {
+                            acknowledged = true;
+                        }
+                    });
+                }
+            });
+
+        // A running job cannot be dismissed: the dialog reappears until it ends.
+        if acknowledged || (!open && finished) {
+            self.hvsc_download = HvscDownloadProgress::Idle;
+        }
+    }
+
     pub(super) fn rename_playlist_window(&mut self, ctx: &egui::Context) {
         let t = Tokens::get(ctx);
         let mut open = self.show_rename_playlist;

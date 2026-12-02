@@ -1,6 +1,6 @@
 [package]
 name = "sidcraft"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "GPL-3.0-only"
 build = "build.rs"
@@ -32,6 +32,12 @@ rand = "0.9"
 raw-window-handle = "0.6"
 # Kokoro-82M text-to-speech used by the DJ announcements in the main build.
 any-tts = { version = "0.2.0", default-features = false, features = ["kokoro"] }
+# Extracts the full HVSC release archive downloaded from Settings. The official
+# archives are PPMd-compressed, so that feature is required.
+sevenz-rust2 = { version = "0.20", default-features = false, features = [
+    "ppmd",
+    "util",
+] }
 
 # Embeds icon/sidcraft.ico into the Windows executable so Explorer, the task
 # bar and Alt+Tab show the application icon.

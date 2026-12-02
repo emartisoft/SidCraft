@@ -9,12 +9,15 @@
 
 use crate::engine::sid_file::SidFile;
 use rand::seq::SliceRandom;
+use reqwest::blocking::Client;
+use sevenz_rust2::{Archive, decompress_file_with_extract_fn};
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Fetches bytes from a URL (http/https), a `file://` URL or a plain local path.
 ///
@@ -179,6 +182,322 @@ fn parse_release(content: &str) -> Option<u32> {
     from_second_line
         .or(from_any_line)
         .and_then(|rest| rest.trim().parse::<u32>().ok())
+}
+
+/// Hosts the complete HVSC release archives.
+pub const HVSC_DOWNLOAD_BASE: &str = "https://hvsc.brona.dk/HVSC";
+
+/// URL of the "all of them" archive for one HVSC release.
+pub fn download_archive_url(release: u32) -> String {
+    format!("{HVSC_DOWNLOAD_BASE}/HVSC_{release}-all-of-them.7z")
+}
+
+/// State of the Settings → HVSC mirrors download task.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HvscDownloadProgress {
+    /// No HVSC download is active.
+    Idle,
+    /// The release number is being read from the active mirror.
+    Resolving { source: String },
+    /// The full `.7z` archive is being downloaded.
+    Downloading {
+        release: u32,
+        url: String,
+        bytes_done: u64,
+        bytes_total: Option<u64>,
+    },
+    /// The archive is being unpacked beside the downloaded file.
+    Extracting {
+        release: u32,
+        entries_done: usize,
+        entries_total: usize,
+        current: String,
+    },
+    /// The collection was unpacked and its C64Music folder is ready.
+    Finished { release: u32, root: PathBuf },
+    /// The download or extraction failed.
+    Error(String),
+}
+
+/// Finds the `C64Music` folder created by the HVSC archive inside `folder`.
+///
+/// The archive's root entry is normally `C64Music`, but the check is
+/// case-insensitive so archives extracted on case-sensitive systems also work.
+pub fn hvsc_root_in(folder: &Path) -> Option<PathBuf> {
+    // Prefer the folder the archive created. This also matters when the chosen
+    // destination is itself named C64Music: the archive then adds another
+    // C64Music folder inside it, and that inner folder is the collection.
+    let nested = fs::read_dir(folder).ok()?.flatten().find_map(|entry| {
+        let is_c64music = entry
+            .file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("C64Music");
+        (is_c64music && entry.path().is_dir()).then(|| entry.path())
+    });
+    if nested.is_some() {
+        return nested;
+    }
+    folder
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("C64Music"))
+        .then(|| folder.to_path_buf())
+}
+
+/// Checks that the chosen HVSC destination exists and can be written to.
+///
+/// A uniquely named probe file catches read-only and missing folders before the
+/// large archive download starts.
+pub fn validate_hvsc_download_folder(path: &Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err(format!(
+            "The selected download folder does not exist: {}",
+            path.display()
+        ));
+    }
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe = path.join(format!(
+        ".sidcraft-write-test-{}-{nonce}",
+        std::process::id()
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "The selected download folder is not writable: {} ({error})",
+            path.display()
+        )),
+    }
+}
+
+/// Returns the progress step (in tenths of a percent) used to throttle updates.
+fn download_step(done: u64, total: Option<u64>) -> u64 {
+    match total {
+        Some(size) if size > 0 => done.saturating_mul(1000) / size,
+        _ => done.saturating_mul(1000) / 1_048_576,
+    }
+}
+
+/// Downloads one archive to a `.part` file and renames it when complete.
+fn download_archive(
+    url: &str,
+    dest: &Path,
+    release: u32,
+    mut report: impl FnMut(HvscDownloadProgress),
+) -> Result<(), String> {
+    let client = Client::builder()
+        .user_agent(concat!("SidCraft/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| format!("Could not create the download client: {error}"))?;
+    let mut response = client
+        .get(url)
+        .send()
+        .map_err(|error| format!("Download request failed: {error}"))?
+        .error_for_status()
+        .map_err(|error| format!("HVSC download failed: {error}"))?;
+    let total = response.content_length();
+    let mut tmp_name = dest.as_os_str().to_os_string();
+    tmp_name.push(".part");
+    let tmp = PathBuf::from(tmp_name);
+
+    let result = (|| -> Result<u64, String> {
+        let mut file = File::create(&tmp)
+            .map_err(|error| format!("Could not create {}: {error}", tmp.display()))?;
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut done = 0u64;
+        let mut last_step: Option<u64> = None;
+        loop {
+            let read = response
+                .read(&mut buffer)
+                .map_err(|error| format!("Could not read the HVSC download: {error}"))?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])
+                .map_err(|error| format!("Could not write {}: {error}", tmp.display()))?;
+            done += read as u64;
+            let step = download_step(done, total);
+            if Some(step) != last_step {
+                last_step = Some(step);
+                report(HvscDownloadProgress::Downloading {
+                    release,
+                    url: url.to_string(),
+                    bytes_done: done,
+                    bytes_total: total,
+                });
+            }
+        }
+        file.flush()
+            .map_err(|error| format!("Could not flush {}: {error}", tmp.display()))?;
+        Ok(done)
+    })();
+
+    let done = match result {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(error);
+        }
+    };
+    fs::rename(&tmp, dest)
+        .map_err(|error| format!("Could not save {}: {error}", dest.display()))?;
+    report(HvscDownloadProgress::Downloading {
+        release,
+        url: url.to_string(),
+        bytes_done: done,
+        bytes_total: Some(total.unwrap_or(done)),
+    });
+    Ok(())
+}
+
+/// Maps an archive entry to a path below `root`, rejecting traversal.
+///
+/// 7z archives created on Windows may use backslashes even when read on
+/// another platform, so both separators are treated alike.
+fn safe_archive_path(root: &Path, entry_name: &str) -> Option<PathBuf> {
+    let entry_name = entry_name.replace('\\', "/");
+    let relative = Path::new(&entry_name);
+    if entry_name.is_empty()
+        || relative
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(root.join(relative))
+}
+
+/// Extracts the HVSC archive into the folder that contains the download.
+fn extract_archive(
+    archive: &Path,
+    folder: &Path,
+    release: u32,
+    mut report: impl FnMut(HvscDownloadProgress),
+) -> Result<(), String> {
+    let entries_total = Archive::open(archive)
+        .map_err(|error| format!("Could not read {}: {error}", archive.display()))?
+        .files
+        .len();
+    report(HvscDownloadProgress::Extracting {
+        release,
+        entries_done: 0,
+        entries_total,
+        current: String::new(),
+    });
+
+    let root = folder.to_path_buf();
+    let mut done = 0usize;
+    let mut last_step: Option<usize> = None;
+    decompress_file_with_extract_fn(archive, folder, |entry, reader, _dest| {
+        let path = safe_archive_path(&root, entry.name()).ok_or_else(|| {
+            sevenz_rust2::Error::from(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Refusing unsafe HVSC path: {}", entry.name()),
+            ))
+        })?;
+        if entry.is_directory() {
+            fs::create_dir_all(&path).map_err(sevenz_rust2::Error::from)?;
+        } else if entry.is_anti_item() {
+            let _ = fs::remove_file(&path);
+        } else {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).map_err(sevenz_rust2::Error::from)?;
+            }
+            let mut file = File::create(&path).map_err(sevenz_rust2::Error::from)?;
+            io::copy(reader, &mut file).map_err(sevenz_rust2::Error::from)?;
+        }
+        done += 1;
+        let step = if entries_total == 0 {
+            0
+        } else {
+            done.saturating_mul(1000) / entries_total
+        };
+        if Some(step) != last_step || done == entries_total {
+            last_step = Some(step);
+            report(HvscDownloadProgress::Extracting {
+                release,
+                entries_done: done,
+                entries_total,
+                current: entry.name().to_string(),
+            });
+        }
+        Ok(true)
+    })
+    .map_err(|error| format!("Could not extract {}: {error}", archive.display()))?;
+
+    if entries_total == 0 {
+        report(HvscDownloadProgress::Extracting {
+            release,
+            entries_done: 0,
+            entries_total: 0,
+            current: String::new(),
+        });
+    }
+    Ok(())
+}
+
+/// Downloads and extracts the complete HVSC collection for `folder`.
+///
+/// The release number is read from the active mirror with
+/// [`fetch_release`]; `fallback_release` is used when that file cannot be read
+/// but the browser already knows the version. The archive is written to
+/// `folder/HVSC_<release>-all-of-them.7z`, then unpacked beside it. The
+/// `C64Music` folder created by the archive is returned in
+/// [`HvscDownloadProgress::Finished`].
+pub fn download_hvsc(
+    base_url: &str,
+    fallback_release: Option<u32>,
+    folder: &Path,
+    mut report: impl FnMut(HvscDownloadProgress),
+) -> Result<(), String> {
+    validate_hvsc_download_folder(folder)?;
+    report(HvscDownloadProgress::Resolving {
+        source: base_url.to_string(),
+    });
+
+    let release = match fetch_release(base_url) {
+        Ok(Some(release)) => release,
+        Ok(None) => fallback_release.ok_or_else(|| {
+            format!(
+                "Could not read the HVSC release number from {base_url}. Choose a mirror with DOCUMENTS/hv_sids.txt and try again."
+            )
+        })?,
+        Err(error) => fallback_release.ok_or_else(|| {
+            format!("Could not read the HVSC release number from {base_url}: {error}")
+        })?,
+    };
+    let url = download_archive_url(release);
+    let archive = folder.join(format!("HVSC_{release}-all-of-them.7z"));
+
+    if archive.is_file() {
+        let size = fs::metadata(&archive).map(|meta| meta.len()).unwrap_or(0);
+        report(HvscDownloadProgress::Downloading {
+            release,
+            url: url.clone(),
+            bytes_done: size,
+            bytes_total: Some(size),
+        });
+    } else {
+        download_archive(&url, &archive, release, &mut report)?;
+    }
+
+    extract_archive(&archive, folder, release, &mut report)?;
+    let root = hvsc_root_in(folder).ok_or_else(|| {
+        format!(
+            "The HVSC archive was extracted, but no C64Music folder was found in {}.",
+            folder.display()
+        )
+    })?;
+    report(HvscDownloadProgress::Finished { release, root });
+    Ok(())
 }
 
 /// Returns the cache directory for crabsid, creating it if needed.
@@ -1172,6 +1491,91 @@ mod tests {
         let location = format!("file://{root_string}");
         let url = mirror_resource_url(&location, &entries[0].path);
         assert_eq!(fetch_bytes(&url).unwrap(), b"PSID local bytes");
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hvsc_archive_url_uses_the_detected_release() {
+        assert_eq!(
+            download_archive_url(85),
+            "https://hvsc.brona.dk/HVSC/HVSC_85-all-of-them.7z"
+        );
+    }
+
+    #[test]
+    fn extracted_hvsc_root_is_the_c64music_folder() {
+        let root = std::env::temp_dir().join(format!(
+            "sidcraft-hvsc-download-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("c64music/MUSICIANS")).unwrap();
+        assert_eq!(hvsc_root_in(&root), Some(root.join("c64music")));
+        // When the chosen folder is itself named C64Music, the archive adds a
+        // second C64Music inside it; that inner folder is the collection.
+        let outer = root.join("C64Music");
+        fs::create_dir_all(outer.join("C64Music/MUSICIANS")).unwrap();
+        assert_eq!(hvsc_root_in(&outer), Some(outer.join("C64Music")));
+        assert!(validate_hvsc_download_folder(&root).is_ok());
+        assert!(validate_hvsc_download_folder(&root.join("missing")).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn archive_paths_cannot_escape_the_download_folder() {
+        let root = Path::new("C:/HVSC");
+        assert_eq!(
+            safe_archive_path(root, "C64Music/MUSICIANS/Tune.sid"),
+            Some(root.join("C64Music/MUSICIANS/Tune.sid"))
+        );
+        assert_eq!(
+            safe_archive_path(root, "C64Music\\MUSICIANS\\Tune.sid"),
+            Some(root.join("C64Music/MUSICIANS/Tune.sid"))
+        );
+        assert!(safe_archive_path(root, "../outside.sid").is_none());
+        assert!(safe_archive_path(root, "..\\outside.sid").is_none());
+        assert!(safe_archive_path(root, "C64Music/../../outside.sid").is_none());
+        assert!(safe_archive_path(root, "").is_none());
+    }
+
+    #[test]
+    fn ppmd_hvsc_archive_extracts_to_a_c64music_root() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hvsc_ppmd.7z");
+        let root = std::env::temp_dir().join(format!(
+            "sidcraft-hvsc-ppmd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+
+        let mut events = Vec::new();
+        extract_archive(&fixture, &root, 85, |event| events.push(event)).unwrap();
+
+        let c64 = hvsc_root_in(&root).expect("C64Music folder");
+        assert_eq!(c64, root.join("C64Music"));
+        let release_text = fs::read_to_string(c64.join("DOCUMENTS/hv_sids.txt")).unwrap();
+        assert_eq!(release_text, "# stub for old updaters\nRelease 85\n");
+        assert_eq!(parse_release(&release_text), Some(85));
+        assert_eq!(
+            fs::read(c64.join("MUSICIANS/A/A-Man/Angel.sid")).unwrap(),
+            b"PSID fixture bytes"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HvscDownloadProgress::Extracting {
+                entries_done: 2,
+                entries_total: 2,
+                ..
+            }
+        )));
 
         fs::remove_dir_all(&root).unwrap();
     }

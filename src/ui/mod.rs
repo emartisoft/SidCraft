@@ -24,6 +24,7 @@ use residfp::ChipModel;
 
 use crate::engine::dj::ModelDownloadProgress;
 use crate::engine::export::ExportFormat;
+use crate::engine::hvsc::HvscDownloadProgress;
 use crate::engine::player::{lock_player, try_lock_player};
 use crate::engine::playlist::playlist_display_name;
 use crate::theme::{self, AccentColor, ThemeKind, ThemePreference, Tokens};
@@ -71,6 +72,7 @@ impl eframe::App for SidcraftApp {
         self.handle_csdb_async();
         self.handle_playlist_download_progress();
         self.handle_dj_download_progress();
+        self.handle_hvsc_download_progress();
         self.handle_seek();
         self.poll_dj();
         self.handle_update_async();
@@ -243,6 +245,9 @@ impl eframe::App for SidcraftApp {
         if !matches!(self.dj_download, ModelDownloadProgress::Idle) {
             self.dj_download_window(ctx);
         }
+        if !matches!(self.hvsc_download, HvscDownloadProgress::Idle) {
+            self.hvsc_download_window(ctx);
+        }
 
         // Repaint only as fast as needed: real-time visuals/timing while playing
         // or seeking, a precise wake-up for the inter-track gap, otherwise idle.
@@ -264,6 +269,12 @@ impl eframe::App for SidcraftApp {
                 PlaylistDownloadProgress::Running { .. }
             )
             || matches!(self.dj_download, ModelDownloadProgress::Running { .. })
+            || matches!(
+                self.hvsc_download,
+                HvscDownloadProgress::Resolving { .. }
+                    | HvscDownloadProgress::Downloading { .. }
+                    | HvscDownloadProgress::Extracting { .. }
+            )
         {
             // Keep the loading state responsive without running at full rate.
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -3185,9 +3196,30 @@ impl SidcraftApp {
                                     self.add_local_hvsc_folder(path);
                                 }
                             });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let busy = !matches!(self.hvsc_download, HvscDownloadProgress::Idle);
+                                if ui
+                                    .add_enabled_ui(!busy, |ui| secondary_button(ui, &t, "Download HVSC"))
+                                    .inner
+                                    .on_hover_text(
+                                        "Download the full HVSC archive and extract C64Music into a folder you choose",
+                                    )
+                                    .clicked()
+                                {
+                                    self.choose_and_download_hvsc();
+                                }
+                                if let Some(release) = self.hvsc_browser.release {
+                                    ui.label(
+                                        RichText::new(format!("HVSC #{release}"))
+                                            .font(theme::regular(11.0))
+                                            .color(t.text_faint),
+                                    );
+                                }
+                            });
                             ui.label(
                                 RichText::new(
-                                    "A local folder must point at the C64Music directory of an HVSC copy.",
+                                    "Download HVSC saves and extracts the complete collection into the folder you choose, then adds its C64Music directory as the active mirror. A local folder must point at the C64Music directory of an HVSC copy.",
                                 )
                                 .font(theme::regular(11.0))
                                 .color(t.text_faint),

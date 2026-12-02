@@ -20,7 +20,9 @@ use engine::audio::AudioOutput;
 use engine::config::Config;
 use engine::dj::ModelDownloadProgress;
 use engine::export::{ExportProgress, ExportSettings};
-use engine::hvsc::{HvscBrowser, HvscCollectionFilter, HvscEntry, normalize_mirror_location};
+use engine::hvsc::{
+    HvscBrowser, HvscCollectionFilter, HvscDownloadProgress, HvscEntry, normalize_mirror_location,
+};
 use engine::player::{
     FilterInfo, NoteSample, SamplingMethod, SharedPlayer, VoiceInfo, create_shared_player,
     lock_player, try_lock_player,
@@ -682,6 +684,10 @@ pub struct SidcraftApp {
     pub dj_download: ModelDownloadProgress,
     /// Receives per-file and per-byte progress from the model download worker.
     dj_download_rx: Option<Receiver<ModelDownloadProgress>>,
+    /// Progress of the full HVSC archive download and extraction.
+    pub hvsc_download: HvscDownloadProgress,
+    /// Receives download and extraction progress from the HVSC worker.
+    hvsc_download_rx: Option<Receiver<HvscDownloadProgress>>,
 
     // Playback behaviour
     pub shuffle: bool,
@@ -1127,6 +1133,8 @@ impl SidcraftApp {
             playlist_download_rx: None,
             dj_download: ModelDownloadProgress::Idle,
             dj_download_rx: None,
+            hvsc_download: HvscDownloadProgress::Idle,
+            hvsc_download_rx: None,
             shuffle: false,
             repeat_mode: RepeatMode::Off,
             hvsc_browser,
@@ -1442,6 +1450,138 @@ impl SidcraftApp {
         self.config.save();
         self.hvsc_open_dir("/");
         self.set_status(format!("Using HVSC mirror “{}”", mirror.name));
+    }
+
+    /// Asks for a destination folder and starts the full HVSC download.
+    pub fn choose_and_download_hvsc(&mut self) {
+        if !matches!(self.hvsc_download, HvscDownloadProgress::Idle) {
+            return;
+        }
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose where to save and extract HVSC")
+            .pick_folder()
+        else {
+            return;
+        };
+        self.start_hvsc_download(folder);
+    }
+
+    /// Downloads the HVSC archive for the active mirror into `folder` and
+    /// unpacks it beside the archive.
+    fn start_hvsc_download(&mut self, folder: PathBuf) {
+        if let Err(error) = engine::hvsc::validate_hvsc_download_folder(&folder) {
+            self.set_status(format!("HVSC download: {error}"));
+            self.hvsc_download = HvscDownloadProgress::Error(error);
+            return;
+        }
+
+        let base_url = self.hvsc_browser.base_url.clone();
+        let fallback_release = self.hvsc_browser.release;
+        let (tx, rx) = channel();
+        self.hvsc_download_rx = Some(rx);
+        self.hvsc_download = HvscDownloadProgress::Resolving {
+            source: base_url.clone(),
+        };
+        self.set_status(format!(
+            "Preparing HVSC download in {}…",
+            folder.display()
+        ));
+
+        std::thread::spawn(move || {
+            if let Err(error) = engine::hvsc::download_hvsc(
+                &base_url,
+                fallback_release,
+                &folder,
+                |event| {
+                    let _ = tx.send(event);
+                },
+            ) {
+                let _ = tx.send(HvscDownloadProgress::Error(error));
+            }
+        });
+    }
+
+    /// Adds the downloaded C64Music folder as the active HVSC mirror.
+    fn register_downloaded_hvsc(&mut self, release: u32, root: PathBuf) {
+        let location = normalize_mirror_location(&root.to_string_lossy());
+        if let Some(id) = self
+            .config
+            .hvsc_mirrors
+            .iter()
+            .find(|mirror| mirror.location == location)
+            .map(|mirror| mirror.id)
+        {
+            self.select_hvsc_mirror(id);
+            self.set_status(format!(
+                "Using HVSC #{release} from {}",
+                root.display()
+            ));
+            return;
+        }
+
+        let id = self
+            .config
+            .hvsc_mirrors
+            .iter()
+            .map(|mirror| mirror.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.config.hvsc_mirrors.push(engine::config::HvscMirror {
+            id,
+            name: format!("HVSC #{release}"),
+            location,
+        });
+        self.config.active_hvsc_mirror = id;
+        self.apply_hvsc_mirror();
+        self.set_status(format!(
+            "HVSC #{release} downloaded to {}",
+            root.display()
+        ));
+    }
+
+    /// Drains HVSC download events and registers the extracted collection.
+    fn handle_hvsc_download_progress(&mut self) {
+        let Some(rx) = self.hvsc_download_rx.as_ref() else {
+            return;
+        };
+        let mut finished = None;
+        let mut error = None;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(HvscDownloadProgress::Finished { release, root }) => {
+                    finished = Some((release, root));
+                    break;
+                }
+                Ok(HvscDownloadProgress::Error(message)) => {
+                    error = Some(message);
+                    break;
+                }
+                Ok(HvscDownloadProgress::Idle) => {}
+                Ok(progress) => self.hvsc_download = progress,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some((release, root)) = finished {
+            self.hvsc_download_rx = None;
+            self.register_downloaded_hvsc(release, root.clone());
+            self.hvsc_download = HvscDownloadProgress::Finished { release, root };
+        } else if let Some(message) = error {
+            self.hvsc_download_rx = None;
+            self.set_status(format!("HVSC download failed: {message}"));
+            self.hvsc_download = HvscDownloadProgress::Error(message);
+        } else if disconnected {
+            self.hvsc_download_rx = None;
+            let message = "The HVSC download worker stopped unexpectedly.".to_string();
+            self.set_status(format!("HVSC download failed: {message}"));
+            self.hvsc_download = HvscDownloadProgress::Error(message);
+        }
     }
 
     pub fn load_sid_direct(&mut self, sid: SidFile, song: Option<u16>, source: Option<String>) {

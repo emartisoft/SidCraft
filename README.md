@@ -9,7 +9,7 @@ SidCraft is a Rust-based desktop player for Commodore 64 SID music files in PSID
 - Emulate C64 SID audio, including tunes that use one, two, or three SID chips. Choose the SID model and the EKV or standard MOS 6581 filter, which is remembered between sessions.
 - Play, pause, stop, and seek. Shuffle and repeat playback.
 - Create, manage, and save M3U playlists.
-- Browse and search an HVSC mirror by title, author, or path. Download tunes from the browser and play them.
+- Browse and search an HVSC mirror by title, author, or path. Download tunes from the browser and play them. Settings can also download the complete HVSC release archive into a folder you choose, extract it with progress, and register its `C64Music` folder as the active mirror.
 - Generate random playlists from the HVSC index (5–100 tracks, from Demos, Games, and/or Musicians) and save them to the library.
 - Choose from eight visualisations: envelope, VU meter, spectrum, spectrogram, oscilloscope, piano roll, filter, and ADSR.
 - Use a frameless mini player (Ctrl+M) with transport controls, a progress bar, and a compact visualisation. Resize it, adjust its opacity, or set it to start on launch.
