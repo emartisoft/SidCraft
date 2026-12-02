@@ -19,7 +19,7 @@ use eframe::egui;
 use engine::audio::AudioOutput;
 use engine::config::Config;
 use engine::dj::ModelDownloadProgress;
-use engine::export::{ExportProgress, ExportSettings};
+use engine::export::{ExportFormat, ExportProgress, ExportSettings};
 use engine::hvsc::{
     HvscBrowser, HvscCollectionFilter, HvscDownloadProgress, HvscEntry, normalize_mirror_location,
 };
@@ -99,7 +99,7 @@ impl View {
             Self::Playlist => "Tracks, subsongs and playlist file",
             Self::Hvsc => "Search and browse the High Voltage SID Collection",
             Self::RandomList => "Build a random playlist from HVSC collections",
-            Self::Export => "Render the active SID tune to WAV, FLAC or MP3",
+            Self::Export => "Render a tune, SID file or playlist to WAV, FLAC or MP3",
             Self::Settings => "Appearance, audio and emulation",
         }
     }
@@ -436,6 +436,92 @@ enum PlaylistDownloadMsg {
         total: usize,
         failed: usize,
     },
+}
+
+/// Source selected at the top of the Export view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportTab {
+    /// The tune that is currently loaded in the player.
+    Current,
+    /// Any SID file chosen from disk.
+    File,
+    /// Every track of a playlist from the library.
+    Playlist,
+}
+
+impl ExportTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Current => "Current track",
+            Self::File => "From file",
+            Self::Playlist => "Playlist",
+        }
+    }
+}
+
+/// One track that a single or bulk export could not render.
+#[derive(Clone, Debug)]
+pub struct ExportFailure {
+    pub name: String,
+    pub error: String,
+}
+
+/// Outcome of a single or bulk export, shown in the result dialog.
+#[derive(Clone, Debug)]
+pub struct ExportReport {
+    /// Folder that received the files.
+    pub destination: PathBuf,
+    /// Number of tracks the job was asked to render.
+    pub total: usize,
+    /// Number of tracks that produced a file.
+    pub succeeded: usize,
+    /// Per-track errors.
+    pub failures: Vec<ExportFailure>,
+    /// True when the user cancelled before every track was handled.
+    pub cancelled: bool,
+    /// Last file that was written successfully.
+    pub last_output: Option<PathBuf>,
+}
+
+/// A single-file or playlist export running in the background.
+#[derive(Clone)]
+pub enum ExportJob {
+    /// No export is active and no result is waiting to be acknowledged.
+    Idle,
+    /// The worker is rendering, shown with an overall progress bar.
+    Running {
+        total: usize,
+        done: usize,
+        current: String,
+        failed: usize,
+        destination: PathBuf,
+        /// Progress of the track that is rendering right now.
+        progress: ExportProgress,
+        cancel: Arc<AtomicBool>,
+    },
+    /// The worker finished; the dialog stays open until acknowledged.
+    Finished(ExportReport),
+}
+
+/// One input of an export worker run. A loaded SID and a playlist source are
+/// mutually exclusive; playlist sources are fetched on the worker thread.
+struct ExportTrack {
+    label: String,
+    sid: Option<SidFile>,
+    source: Option<String>,
+    subsong: Option<u16>,
+    output: Option<PathBuf>,
+}
+
+enum ExportMsg {
+    Track {
+        done: usize,
+        total: usize,
+        current: String,
+        failed: usize,
+        progress: ExportProgress,
+    },
+    Finished(ExportReport),
 }
 
 /// Normalizes playlist search text the same way the HVSC browser does: folded
@@ -792,9 +878,21 @@ pub struct SidcraftApp {
 
     // Export panel
     pub export_settings: ExportSettings,
-    pub export_progress: Option<ExportProgress>,
-    pub export_output_dir: Option<std::path::PathBuf>,
-    pub export_last_path: Option<std::path::PathBuf>,
+    pub export_job: ExportJob,
+    pub export_tab: ExportTab,
+    pub export_output_dir: Option<PathBuf>,
+    pub export_last_path: Option<PathBuf>,
+    /// SID file chosen on the "From file" tab.
+    pub export_file_path: Option<PathBuf>,
+    pub export_file_sid: Option<SidFile>,
+    pub export_file_subsong: u16,
+    pub export_file_error: Option<String>,
+    /// Playlist chosen on the "Playlist" tab and its cached entries.
+    pub export_playlist_path: Option<PathBuf>,
+    pub export_playlist_entries: Vec<playlist::PlaylistEntry>,
+    pub export_playlist_error: Option<String>,
+    /// Receives per-track progress while an export job runs.
+    export_job_rx: Option<Receiver<ExportMsg>>,
 }
 
 fn default_playlist_path() -> PathBuf {
@@ -1203,9 +1301,18 @@ impl SidcraftApp {
                 ekv_filter,
                 ..ExportSettings::default()
             },
-            export_progress: None,
+            export_job: ExportJob::Idle,
+            export_tab: ExportTab::Current,
             export_output_dir: None,
             export_last_path: None,
+            export_file_path: None,
+            export_file_sid: None,
+            export_file_subsong: 1,
+            export_file_error: None,
+            export_playlist_path: None,
+            export_playlist_entries: Vec::new(),
+            export_playlist_error: None,
+            export_job_rx: None,
         };
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -3939,24 +4046,63 @@ impl SidcraftApp {
         self.chip_models.len() * 3
     }
 
-    /// Kicks off a background export render.
-    pub fn start_export(&mut self) {
-        use engine::export::render_to_file;
+    /// True while a single or bulk export is running.
+    pub fn export_running(&self) -> bool {
+        matches!(self.export_job, ExportJob::Running { .. })
+    }
 
-        // Pick an output path
+    /// Starts the export selected by the active tab.
+    pub fn start_export(&mut self) {
+        if self.export_running() {
+            return;
+        }
+        match self.export_tab {
+            ExportTab::Current => {
+                if self.sid_file.name.is_empty() {
+                    self.set_status("No active track to export");
+                    return;
+                }
+                let sid = self.sid_file.clone();
+                let subsong = self.export_settings.subsong.clamp(1, sid.songs.max(1));
+                let label = if sid.name.is_empty() {
+                    "Current track".to_string()
+                } else {
+                    sid.name.clone()
+                };
+                self.start_single_export(sid, subsong, label);
+            }
+            ExportTab::File => {
+                let Some(sid) = self.export_file_sid.clone() else {
+                    self.set_status("Choose a SID file first");
+                    return;
+                };
+                let subsong = self.export_file_subsong.clamp(1, sid.songs.max(1));
+                let label = if sid.name.trim().is_empty() {
+                    self.export_file_path
+                        .as_ref()
+                        .and_then(|path| path.file_name())
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "SID file".to_string())
+                } else {
+                    sid.name.clone()
+                };
+                self.start_single_export(sid, subsong, label);
+            }
+            ExportTab::Playlist => self.start_playlist_export(),
+        }
+    }
+
+    /// Asks for an output file and starts a one-track export.
+    fn start_single_export(&mut self, sid: SidFile, subsong: u16, label: String) {
         let ext = self.export_settings.format.extension();
         let suggested = engine::export::suggested_filename(
-            &self.sid_file,
-            self.export_settings.subsong,
+            &sid,
+            subsong,
             self.export_settings.format,
         );
         let dialog = rfd::FileDialog::new()
-            .add_filter(
-                self.export_settings.format.label(),
-                &[ext],
-            )
+            .add_filter(self.export_settings.format.label(), &[ext])
             .set_file_name(&suggested);
-
         let dialog = if let Some(ref dir) = self.export_output_dir {
             dialog.set_directory(dir)
         } else {
@@ -3968,44 +4114,415 @@ impl SidcraftApp {
         };
 
         // Ensure the file has the extension matching the selected format.
-        // Some save dialogs (or manual edits) may omit or keep a previous extension,
-        // which would cause ffmpeg to pick the wrong container/format.
+        // Some save dialogs (or manual edits) may omit or keep a previous
+        // extension, which would cause ffmpeg to pick the wrong container.
         if path.extension().and_then(|e| e.to_str()) != Some(ext) {
             path.set_extension(ext);
         }
 
-        // Remember the chosen directory for next time
-        if let Some(parent) = path.parent() {
-            self.export_output_dir = Some(parent.to_path_buf());
-        }
-
-        let total_samples =
-            (self.export_settings.duration_secs * self.export_settings.sample_rate as f32) as u64;
-        let progress = ExportProgress::new(total_samples);
-        let progress_clone = progress.clone();
-
+        let destination = path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.export_output_dir = Some(destination.clone());
         self.export_last_path = Some(path.clone());
-        self.export_progress = Some(progress);
 
-        // Ensure voice_mutes has the right length
-        let voice_count = self.total_voices();
-        if self.export_settings.voice_mutes.len() != voice_count {
-            self.export_settings.voice_mutes.resize(voice_count, false);
+        let mut settings = self.export_settings.clone();
+        settings.subsong = subsong;
+        let track = ExportTrack {
+            label,
+            sid: Some(sid),
+            source: None,
+            subsong: Some(subsong),
+            output: Some(path),
+        };
+        self.begin_export(
+            vec![track],
+            destination,
+            settings,
+            self.hvsc_browser.clone(),
+            false,
+        );
+    }
+
+    /// Asks for a destination folder and exports every entry of the selected
+    /// playlist into it.
+    fn start_playlist_export(&mut self) {
+        let path = self
+            .export_playlist_path
+            .clone()
+            .unwrap_or_else(|| self.playlist_path.clone());
+        let playlist = match Playlist::load(&path) {
+            Ok(playlist) => playlist,
+            Err(error) => {
+                self.set_status(format!("Could not load playlist: {error}"));
+                return;
+            }
+        };
+        if playlist.is_empty() {
+            self.set_status("Playlist is empty");
+            return;
         }
 
-        let sid_file = self.sid_file.clone();
+        let start_dir = self
+            .export_output_dir
+            .clone()
+            .or_else(|| path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
+        let Some(destination) = rfd::FileDialog::new()
+            .set_directory(start_dir)
+            .pick_folder()
+        else {
+            return;
+        };
+        self.export_output_dir = Some(destination.clone());
+
+        let total = playlist.len();
+        let tracks: Vec<ExportTrack> = playlist
+            .entries
+            .iter()
+            .map(|entry| ExportTrack {
+                label: entry.display_name.clone(),
+                sid: None,
+                source: Some(entry.source.clone()),
+                subsong: entry.subsong,
+                output: None,
+            })
+            .collect();
+
+        self.export_playlist_path = Some(path);
+        self.export_playlist_entries = playlist.entries;
+        self.export_playlist_error = None;
+
         let settings = self.export_settings.clone();
+        self.begin_export(
+            tracks,
+            destination,
+            settings,
+            self.hvsc_browser.clone(),
+            true,
+        );
+        self.set_status(format!("Exporting {total} playlist tracks…"));
+    }
+
+    /// Spawns the worker that renders `tracks` and wires up the progress dialog.
+    fn begin_export(
+        &mut self,
+        tracks: Vec<ExportTrack>,
+        destination: PathBuf,
+        settings: ExportSettings,
+        browser: HvscBrowser,
+        per_track_duration: bool,
+    ) {
+        if tracks.is_empty() {
+            self.set_status("Nothing to export");
+            return;
+        }
+
+        let total = tracks.len();
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut progress = ExportProgress::new(0);
+        progress.cancel = cancel.clone();
+
+        self.export_job_rx = Some(rx);
+        self.export_job = ExportJob::Running {
+            total,
+            done: 0,
+            current: tracks[0].label.clone(),
+            failed: 0,
+            destination: destination.clone(),
+            progress,
+            cancel: cancel.clone(),
+        };
 
         std::thread::spawn(move || {
-            render_to_file(&sid_file, &settings, &path, &progress_clone);
+            run_export_job(tracks, settings, browser, destination, tx, cancel, per_track_duration);
+        });
+    }
+
+    /// Reloads the playlist shown on the Export view's Playlist tab.
+    pub fn reload_export_playlist(&mut self) {
+        let path = self
+            .export_playlist_path
+            .clone()
+            .unwrap_or_else(|| self.playlist_path.clone());
+        match Playlist::load(&path) {
+            Ok(playlist) => {
+                self.export_playlist_path = Some(path);
+                self.export_playlist_entries = playlist.entries;
+                self.export_playlist_error = None;
+            }
+            Err(error) => {
+                self.export_playlist_path = Some(path);
+                self.export_playlist_entries.clear();
+                self.export_playlist_error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Drains export worker messages so the dialog can show overall progress.
+    fn handle_export_progress(&mut self) {
+        let Some(rx) = self.export_job_rx.as_ref() else {
+            return;
+        };
+        let mut finished = None;
+        let mut last = None;
+        let mut disconnected = false;
+
+        loop {
+            match rx.try_recv() {
+                Ok(ExportMsg::Track {
+                    done,
+                    total,
+                    current,
+                    failed,
+                    progress,
+                }) => last = Some((done, total, current, failed, progress)),
+                Ok(ExportMsg::Finished(report)) => finished = Some(report),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+
+        if let Some((done, total, current, failed, progress)) = last
+            && let ExportJob::Running {
+                done: job_done,
+                total: job_total,
+                current: job_current,
+                failed: job_failed,
+                progress: job_progress,
+                ..
+            } = &mut self.export_job
+        {
+            *job_done = done;
+            *job_total = total;
+            *job_current = current;
+            *job_failed = failed;
+            *job_progress = progress;
+        }
+
+        if let Some(report) = finished {
+            self.export_job_rx = None;
+            if let Some(path) = &report.last_output {
+                self.export_last_path = Some(path.clone());
+            }
+            if report.cancelled {
+                self.set_status("Export cancelled");
+            } else if report.failures.is_empty() {
+                self.set_status(format!(
+                    "Exported {} track{} to {}",
+                    report.succeeded,
+                    if report.succeeded == 1 { "" } else { "s" },
+                    report.destination.display()
+                ));
+            } else {
+                self.set_status(format!(
+                    "Exported {} of {} tracks; {} failed",
+                    report.succeeded,
+                    report.total,
+                    report.failures.len()
+                ));
+            }
+            self.export_job = ExportJob::Finished(report);
+        } else if disconnected {
+            self.export_job_rx = None;
+            let (total, destination) = match &self.export_job {
+                ExportJob::Running {
+                    total, destination, ..
+                } => (*total, destination.clone()),
+                _ => (0, PathBuf::from(".")),
+            };
+            self.set_status("The export worker stopped unexpectedly");
+            self.export_job = ExportJob::Finished(ExportReport {
+                destination,
+                total,
+                succeeded: 0,
+                failures: vec![ExportFailure {
+                    name: "Export worker".to_string(),
+                    error: "The export worker stopped unexpectedly.".to_string(),
+                }],
+                cancelled: false,
+                last_output: None,
+            });
+        }
+    }
+}
+
+/// Worker body for a single or bulk export. Playlist sources are fetched and
+/// parsed here so remote playlists do not block the UI thread. When
+/// `per_track_duration` is set (playlist exports) every tune is rendered for its
+/// own real length from the HVSC duration database, falling back to the shared
+/// export duration.
+fn run_export_job(
+    tracks: Vec<ExportTrack>,
+    mut settings: ExportSettings,
+    browser: HvscBrowser,
+    destination: PathBuf,
+    tx: Sender<ExportMsg>,
+    cancel: Arc<AtomicBool>,
+    per_track_duration: bool,
+) {
+    let total = tracks.len();
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut succeeded = 0usize;
+    let mut failures = Vec::new();
+    let mut used_names = HashSet::new();
+    let mut last_output = None;
+
+    for track in tracks {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let (sid, subsong, output) = if let Some(sid) = track.sid {
+            let subsong = track.subsong.unwrap_or(settings.subsong);
+            (
+                sid,
+                subsong,
+                track
+                    .output
+                    .expect("single exports always carry an output path"),
+            )
+        } else {
+            let source = track.source.as_deref().unwrap_or_default();
+            match playlist::fetch_sid_bytes_with_fallback(source, &browser.base_url)
+                .and_then(|bytes| SidFile::parse(&bytes))
+            {
+                Ok(sid) => {
+                    let subsong = track
+                        .subsong
+                        .unwrap_or(sid.start_song)
+                        .clamp(1, sid.songs.max(1));
+                    let filename =
+                        unique_export_filename(&sid, subsong, settings.format, &mut used_names);
+                    (sid, subsong, destination.join(filename))
+                }
+                Err(error) => {
+                    done += 1;
+                    failed += 1;
+                    failures.push(ExportFailure {
+                        name: track.label.clone(),
+                        error: error.to_string(),
+                    });
+                    let mut progress = ExportProgress::new(0);
+                    progress.cancel = cancel.clone();
+                    progress.done.store(true, Ordering::Relaxed);
+                    let _ = tx.send(ExportMsg::Track {
+                        done,
+                        total,
+                        current: track.label,
+                        failed,
+                        progress,
+                    });
+                    continue;
+                }
+            }
+        };
+
+        let voice_count = sid.sid_count() * 3;
+        if settings.voice_mutes.len() < voice_count {
+            settings.voice_mutes.resize(voice_count, false);
+        }
+
+        // Playlist exports render each tune for its own real length when the
+        // HVSC duration database knows it; other exports use the shared setting.
+        let duration_secs = if per_track_duration {
+            browser
+                .song_duration(&sid.md5, subsong)
+                .map(|duration| duration.as_secs_f32())
+                .unwrap_or(settings.duration_secs)
+        } else {
+            settings.duration_secs
+        };
+
+        let total_samples = (duration_secs * settings.sample_rate as f32) as u64;
+        let mut progress = ExportProgress::new(total_samples);
+        progress.cancel = cancel.clone();
+
+        let _ = tx.send(ExportMsg::Track {
+            done,
+            total,
+            current: track.label.clone(),
+            failed,
+            progress: progress.clone(),
         });
 
-        self.set_status(format!(
-            "Exporting {} to {}…",
-            self.export_settings.format.label(),
-            self.export_last_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
-        ));
+        settings.subsong = subsong;
+        settings.duration_secs = duration_secs;
+        engine::export::render_to_file(&sid, &settings, &output, &progress);
+
+        if let Some(error) = progress.error_message() {
+            failed += 1;
+            failures.push(ExportFailure {
+                name: track.label.clone(),
+                error,
+            });
+        } else if !progress.is_cancelled() {
+            succeeded += 1;
+            last_output = Some(output);
+        }
+
+        done += 1;
+        let _ = tx.send(ExportMsg::Track {
+            done,
+            total,
+            current: track.label,
+            failed,
+            progress,
+        });
+
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
     }
+
+    let report = ExportReport {
+        destination,
+        total,
+        succeeded,
+        failures,
+        cancelled: cancel.load(Ordering::Relaxed),
+        last_output,
+    };
+    let _ = tx.send(ExportMsg::Finished(report));
+}
+
+/// Adds a numeric suffix when a playlist contains two tunes with the same
+/// title, so a bulk export never overwrites an earlier file.
+fn unique_export_filename(
+    sid: &SidFile,
+    subsong: u16,
+    format: ExportFormat,
+    used: &mut HashSet<String>,
+) -> String {
+    let base = engine::export::suggested_filename(sid, subsong, format);
+    let path = Path::new(&base);
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "export".to_string());
+    let extension = path
+        .extension()
+        .map(|extension| extension.to_string_lossy().to_string())
+        .unwrap_or_else(|| format.extension().to_string());
+
+    let mut name = base;
+    if !used.insert(name.to_lowercase()) {
+        let mut suffix = 2;
+        loop {
+            name = format!("{stem} ({suffix}).{extension}");
+            if used.insert(name.to_lowercase()) {
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    name
 }
 
 /// Selects the Linux display backend before winit creates the event loop.
@@ -4128,8 +4645,12 @@ mod tests {
     use super::{
         DjAnnounceAnimation, hvsc_sid_path, playlist_rows_for_query, playlist_search_indices,
         sid_download_filename, sid_source_is_from_hvsc_mirror, track_end_fade,
+        unique_export_filename,
     };
+    use crate::engine::export::ExportFormat;
     use crate::engine::playlist::{PlaylistEntry, fetch_sid_bytes};
+    use crate::engine::sid_file::SidFile;
+    use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -4138,6 +4659,27 @@ mod tests {
         assert_eq!(sid_download_filename("A/B\\C.sid"), "A_B_C.sid");
         assert_eq!(sid_download_filename(" Tune. "), "Tune.sid");
         assert_eq!(sid_download_filename(""), "tune.sid");
+    }
+
+    #[test]
+    fn bulk_export_names_do_not_overwrite_tracks_with_the_same_title() {
+        let mut sid = SidFile::silent();
+        sid.name = "Same Tune".to_string();
+        sid.songs = 2;
+        let mut used = HashSet::new();
+
+        assert_eq!(
+            unique_export_filename(&sid, 1, ExportFormat::Wav, &mut used),
+            "Same Tune - 01.wav"
+        );
+        assert_eq!(
+            unique_export_filename(&sid, 1, ExportFormat::Wav, &mut used),
+            "Same Tune - 01 (2).wav"
+        );
+        assert_eq!(
+            unique_export_filename(&sid, 1, ExportFormat::Flac, &mut used),
+            "Same Tune - 01.flac"
+        );
     }
 
     #[test]

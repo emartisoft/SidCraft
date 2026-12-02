@@ -13,7 +13,6 @@
 //! pasteboard, a right inspector plus a navigation rail, and a status bar. The
 //! SID-specific views (player, playlist, HVSC, settings) live inside that shell.
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -27,11 +26,12 @@ use crate::engine::export::ExportFormat;
 use crate::engine::hvsc::HvscDownloadProgress;
 use crate::engine::player::{lock_player, try_lock_player};
 use crate::engine::playlist::playlist_display_name;
+use crate::engine::sid_file::SidFile;
 use crate::theme::{self, AccentColor, ThemeKind, ThemePreference, Tokens};
 use crate::visuals::SPECTROGRAM_COLUMNS;
 use crate::{
-    ConfirmAction, PlaylistDownloadProgress, SidcraftApp, UpdatePhase, View, VizMode,
-    playlist_rows_for_query,
+    ConfirmAction, ExportJob, ExportTab, PlaylistDownloadProgress, SidcraftApp, UpdatePhase, View,
+    VizMode, playlist_rows_for_query,
 };
 
 mod dialogs;
@@ -71,6 +71,7 @@ impl eframe::App for SidcraftApp {
         self.handle_async_hvsc();
         self.handle_csdb_async();
         self.handle_playlist_download_progress();
+        self.handle_export_progress();
         self.handle_dj_download_progress();
         self.handle_hvsc_download_progress();
         self.handle_seek();
@@ -242,6 +243,9 @@ impl eframe::App for SidcraftApp {
         if !matches!(self.playlist_download, PlaylistDownloadProgress::Idle) {
             self.playlist_download_window(ctx);
         }
+        if !matches!(self.export_job, ExportJob::Idle) {
+            self.export_job_window(ctx);
+        }
         if !matches!(self.dj_download, ModelDownloadProgress::Idle) {
             self.dj_download_window(ctx);
         }
@@ -262,7 +266,7 @@ impl eframe::App for SidcraftApp {
             ctx.request_repaint_after(Duration::from_millis(25));
         } else if self.hvsc_loading
             || self.csdb_releases.as_ref().is_some_and(|dialog| dialog.loading)
-            || self.export_progress.is_some()
+            || self.export_running()
             || self.update_busy()
             || matches!(
                 self.playlist_download,
@@ -2521,27 +2525,6 @@ impl SidcraftApp {
     fn export_view(&mut self, ui: &mut egui::Ui) {
         let t = Tokens::get(ui.ctx());
 
-        // Check if an export just finished
-        let export_done = self
-            .export_progress
-            .as_ref()
-            .map_or(false, |p| p.is_done());
-        if export_done {
-            if let Some(p) = self.export_progress.take() {
-                if let Some(err) = p.error_message() {
-                    self.set_status(format!("Export failed: {err}"));
-                } else if !p.is_cancelled() {
-                    if let Some(ref path) = self.export_last_path {
-                        self.set_status(format!("Export saved: {}", path.display()));
-                    } else {
-                        self.set_status("Export complete");
-                    }
-                } else {
-                    self.set_status("Export cancelled");
-                }
-            }
-        }
-
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -2559,77 +2542,366 @@ impl SidcraftApp {
                                 .font(theme::semibold(22.0))
                                 .color(t.text),
                         );
-                        let subtitle = if self.sid_file.name.is_empty() {
-                            "No active track. Open a SID file to enable export.".to_string()
-                        } else {
-                            format!("Export \"{}\" to WAV, FLAC or MP3.", self.track_title())
-                        };
                         ui.label(
-                            RichText::new(subtitle)
-                                .font(theme::regular(12.0))
-                                .color(t.text_muted),
+                            RichText::new(
+                                "Choose the current tune, any SID file from disk, or a whole playlist. \
+                                 Every source uses the same audio settings below.",
+                            )
+                            .font(theme::regular(12.0))
+                            .color(t.text_muted),
                         );
+                        ui.add_space(12.0);
+
+                        let tab_index = match self.export_tab {
+                            ExportTab::Current => 0,
+                            ExportTab::File => 1,
+                            ExportTab::Playlist => 2,
+                        };
+                        let tab_labels = [
+                            ExportTab::Current.label(),
+                            ExportTab::File.label(),
+                            ExportTab::Playlist.label(),
+                        ];
+                        if let Some(choice) = segmented(ui, &t, tab_index, &tab_labels) {
+                            self.export_tab = match choice {
+                                1 => ExportTab::File,
+                                2 => ExportTab::Playlist,
+                                _ => ExportTab::Current,
+                            };
+                            if self.export_tab == ExportTab::Playlist {
+                                if self.export_playlist_path.is_none() {
+                                    self.export_playlist_path = Some(self.playlist_path.clone());
+                                }
+                                self.reload_export_playlist();
+                            }
+                        }
                         ui.add_space(16.0);
 
-                        // ── Active Track Details ────────────────────────────
-                        settings_card(ui, &t, "Active SID Track", |ui| {
-                            let title = self.track_title();
-                            property_row(ui, &t, "Title", &title);
-                            let author = if self.sid_file.author.is_empty() {
-                                "Unknown author".to_string()
-                            } else {
-                                self.sid_file.author.clone()
-                            };
-                            property_row(ui, &t, "Author", &author);
-                            if !self.sid_file.released.is_empty() {
-                                property_row(ui, &t, "Released", &self.sid_file.released);
-                            }
-                            property_row(ui, &t, "Clock", self.clock_label());
-                            property_row(ui, &t, "SID chip", self.chip_label());
-                            property_row(ui, &t, "Chips", self.sid_count_label());
-                            property_row(
-                                ui,
-                                &t,
-                                "Subsong",
-                                &format!("{} of {}", self.export_settings.subsong, self.total_songs),
-                            );
+                        if self.export_tab == ExportTab::Current {
+                            // ── Active Track Details ────────────────────────
+                            settings_card(ui, &t, "Active SID Track", |ui| {
+                                let title = self.track_title();
+                                property_row(ui, &t, "Title", &title);
+                                let author = if self.sid_file.author.is_empty() {
+                                    "Unknown author".to_string()
+                                } else {
+                                    self.sid_file.author.clone()
+                                };
+                                property_row(ui, &t, "Author", &author);
+                                if !self.sid_file.released.is_empty() {
+                                    property_row(ui, &t, "Released", &self.sid_file.released);
+                                }
+                                property_row(ui, &t, "Clock", self.clock_label());
+                                property_row(ui, &t, "SID chip", self.chip_label());
+                                property_row(ui, &t, "Chips", self.sid_count_label());
+                                property_row(
+                                    ui,
+                                    &t,
+                                    "Subsong",
+                                    &format!(
+                                        "{} of {}",
+                                        self.export_settings.subsong, self.total_songs
+                                    ),
+                                );
 
-                            if self.total_songs > 1 {
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Select Subsong")
-                                            .font(theme::medium(12.0))
-                                            .color(t.text),
-                                    );
+                                if self.total_songs > 1 {
                                     ui.add_space(8.0);
-                                    if icon_button(ui, &t, "chevron-left", 26.0, false, "Previous subsong").clicked()
-                                        && self.export_settings.subsong > 1
-                                    {
-                                        self.export_settings.subsong -= 1;
-                                        if let Some(dur) = self.hvsc_browser.song_duration(&self.sid_file.md5, self.export_settings.subsong) {
-                                            self.export_settings.duration_secs = dur.as_secs_f32();
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Select Subsong")
+                                                .font(theme::medium(12.0))
+                                                .color(t.text),
+                                        );
+                                        ui.add_space(8.0);
+                                        if icon_button(
+                                            ui,
+                                            &t,
+                                            "chevron-left",
+                                            26.0,
+                                            false,
+                                            "Previous subsong",
+                                        )
+                                        .clicked()
+                                            && self.export_settings.subsong > 1
+                                        {
+                                            self.export_settings.subsong -= 1;
+                                            if let Some(dur) = self.hvsc_browser.song_duration(
+                                                &self.sid_file.md5,
+                                                self.export_settings.subsong,
+                                            ) {
+                                                self.export_settings.duration_secs =
+                                                    dur.as_secs_f32();
+                                            }
                                         }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:02} / {:02}",
+                                                self.export_settings.subsong, self.total_songs
+                                            ))
+                                            .font(theme::mono(12.0))
+                                            .color(t.text_muted),
+                                        );
+                                        if icon_button(
+                                            ui,
+                                            &t,
+                                            "chevron-right",
+                                            26.0,
+                                            false,
+                                            "Next subsong",
+                                        )
+                                        .clicked()
+                                            && self.export_settings.subsong < self.total_songs
+                                        {
+                                            self.export_settings.subsong += 1;
+                                            if let Some(dur) = self.hvsc_browser.song_duration(
+                                                &self.sid_file.md5,
+                                                self.export_settings.subsong,
+                                            ) {
+                                                self.export_settings.duration_secs =
+                                                    dur.as_secs_f32();
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        } else if self.export_tab == ExportTab::File {
+                            settings_card(ui, &t, "SID File", |ui| {
+                                ui.horizontal(|ui| {
+                                    let display = self
+                                        .export_file_path
+                                        .as_ref()
+                                        .map(|path| path.display().to_string())
+                                        .unwrap_or_else(|| "No file chosen".to_string());
+                                    ui.label(
+                                        RichText::new(display)
+                                            .font(theme::mono(11.5))
+                                            .color(if self.export_file_path.is_some() {
+                                                t.text
+                                            } else {
+                                                t.text_faint
+                                            }),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if secondary_button(ui, &t, "Choose SID file…").clicked()
+                                            && let Some(path) = rfd::FileDialog::new()
+                                                .add_filter("SID tunes", &["sid", "mus"])
+                                                .pick_file()
+                                        {
+                                            match SidFile::load(&path) {
+                                                Ok(sid) => {
+                                                    self.export_file_subsong =
+                                                        sid.start_song.clamp(1, sid.songs.max(1));
+                                                    if let Some(duration) = self
+                                                        .hvsc_browser
+                                                        .song_duration(
+                                                            &sid.md5,
+                                                            self.export_file_subsong,
+                                                        )
+                                                    {
+                                                        self.export_settings.duration_secs =
+                                                            duration.as_secs_f32();
+                                                    }
+                                                    self.export_file_error = None;
+                                                    self.export_file_path = Some(path);
+                                                    self.export_file_sid = Some(sid);
+                                                }
+                                                Err(error) => {
+                                                    self.export_file_path = Some(path);
+                                                    self.export_file_sid = None;
+                                                    self.export_file_error = Some(format!(
+                                                        "Could not open SID file: {error}"
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+
+                                if let Some(sid) = self.export_file_sid.clone() {
+                                    ui.add_space(6.0);
+                                    property_row(
+                                        ui,
+                                        &t,
+                                        "Title",
+                                        if sid.name.is_empty() { "(untitled)" } else { &sid.name },
+                                    );
+                                    property_row(
+                                        ui,
+                                        &t,
+                                        "Author",
+                                        if sid.author.is_empty() {
+                                            "Unknown author"
+                                        } else {
+                                            &sid.author
+                                        },
+                                    );
+                                    if !sid.released.is_empty() {
+                                        property_row(ui, &t, "Released", &sid.released);
                                     }
+                                    property_row(ui, &t, "Songs", &sid.songs.to_string());
+                                    property_row(
+                                        ui,
+                                        &t,
+                                        "Subsong",
+                                        &format!("{} of {}", self.export_file_subsong, sid.songs),
+                                    );
+
+                                    if sid.songs > 1 {
+                                        ui.add_space(8.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Select Subsong")
+                                                    .font(theme::medium(12.0))
+                                                    .color(t.text),
+                                            );
+                                            ui.add_space(8.0);
+                                            if icon_button(
+                                                ui,
+                                                &t,
+                                                "chevron-left",
+                                                26.0,
+                                                false,
+                                                "Previous subsong",
+                                            )
+                                            .clicked()
+                                                && self.export_file_subsong > 1
+                                            {
+                                                self.export_file_subsong -= 1;
+                                                if let Some(duration) = self
+                                                    .hvsc_browser
+                                                    .song_duration(
+                                                        &sid.md5,
+                                                        self.export_file_subsong,
+                                                    )
+                                                {
+                                                    self.export_settings.duration_secs =
+                                                        duration.as_secs_f32();
+                                                }
+                                            }
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:02} / {:02}",
+                                                    self.export_file_subsong, sid.songs
+                                                ))
+                                                .font(theme::mono(12.0))
+                                                .color(t.text_muted),
+                                            );
+                                            if icon_button(
+                                                ui,
+                                                &t,
+                                                "chevron-right",
+                                                26.0,
+                                                false,
+                                                "Next subsong",
+                                            )
+                                            .clicked()
+                                                && self.export_file_subsong < sid.songs
+                                            {
+                                                self.export_file_subsong += 1;
+                                                if let Some(duration) = self
+                                                    .hvsc_browser
+                                                    .song_duration(
+                                                        &sid.md5,
+                                                        self.export_file_subsong,
+                                                    )
+                                                {
+                                                    self.export_settings.duration_secs =
+                                                        duration.as_secs_f32();
+                                                }
+                                            }
+                                        });
+                                    }
+                                } else if let Some(error) = &self.export_file_error {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(error)
+                                            .font(theme::regular(11.5))
+                                            .color(t.accent_text),
+                                    );
+                                } else {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Pick a .sid file to export it without changing what is playing.",
+                                        )
+                                        .font(theme::regular(11.0))
+                                        .color(t.text_faint),
+                                    );
+                                }
+                            });
+                        } else {
+                            if self.export_playlist_path.is_none() {
+                                self.export_playlist_path = Some(self.playlist_path.clone());
+                                self.reload_export_playlist();
+                            }
+                            settings_card(ui, &t, "Playlist", |ui| {
+                                let files = self.playlist_files.clone();
+                                let selected_path = self
+                                    .export_playlist_path
+                                    .clone()
+                                    .unwrap_or_else(|| self.playlist_path.clone());
+                                let mut chosen = None;
+                                ui.horizontal(|ui| {
+                                    ui.add_sized(
+                                        [110.0, 18.0],
+                                        egui::Label::new(
+                                            RichText::new("Playlist")
+                                                .font(theme::regular(11.5))
+                                                .color(t.text_faint),
+                                        ),
+                                    );
+                                    egui::ComboBox::from_id_salt("export-playlist")
+                                        .width(260.0)
+                                        .selected_text(playlist_display_name(&selected_path))
+                                        .show_ui(ui, |ui| {
+                                            if files.is_empty() {
+                                                ui.label("No playlists in the library");
+                                            }
+                                            for path in &files {
+                                                if ui
+                                                    .selectable_label(
+                                                        *path == selected_path,
+                                                        playlist_display_name(path),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    chosen = Some(path.clone());
+                                                }
+                                            }
+                                        });
+                                });
+                                if let Some(path) = chosen {
+                                    self.export_playlist_path = Some(path);
+                                    self.reload_export_playlist();
+                                }
+
+                                ui.add_space(6.0);
+                                if let Some(error) = &self.export_playlist_error {
+                                    ui.label(
+                                        RichText::new(error)
+                                            .font(theme::regular(11.5))
+                                            .color(t.accent_text),
+                                    );
+                                } else {
+                                    let count = self.export_playlist_entries.len();
                                     ui.label(
                                         RichText::new(format!(
-                                            "{:02} / {:02}",
-                                            self.export_settings.subsong, self.total_songs
+                                            "{count} track{} will be exported to the destination folder.",
+                                            if count == 1 { "" } else { "s" }
                                         ))
-                                        .font(theme::mono(12.0))
-                                        .color(t.text_muted),
+                                        .font(theme::regular(11.5))
+                                        .color(if count == 0 { t.text_faint } else { t.text }),
                                     );
-                                    if icon_button(ui, &t, "chevron-right", 26.0, false, "Next subsong").clicked()
-                                        && self.export_settings.subsong < self.total_songs
-                                    {
-                                        self.export_settings.subsong += 1;
-                                        if let Some(dur) = self.hvsc_browser.song_duration(&self.sid_file.md5, self.export_settings.subsong) {
-                                            self.export_settings.duration_secs = dur.as_secs_f32();
-                                        }
-                                    }
-                                });
-                            }
-                        });
+                                    ui.label(
+                                        RichText::new(
+                                            "Each entry uses its own subsong override when the playlist has one.",
+                                        )
+                                        .font(theme::regular(11.0))
+                                        .color(t.text_faint),
+                                    );
+                                }
+                            });
+                        }
 
                         // ── SID Fine Tuning ─────────────────────────────────
                         settings_card(ui, &t, "SID Fine Tuning", |ui| {
@@ -2659,7 +2931,14 @@ impl SidcraftApp {
                             );
                             ui.add_space(4.0);
 
-                            let voice_count = self.total_voices();
+                            let voice_count = match self.export_tab {
+                                ExportTab::File => self
+                                    .export_file_sid
+                                    .as_ref()
+                                    .map(|sid| sid.sid_count() * 3)
+                                    .unwrap_or(0),
+                                _ => self.total_voices(),
+                            };
                             if self.export_settings.voice_mutes.len() < voice_count {
                                 self.export_settings.voice_mutes.resize(voice_count, false);
                             }
@@ -2711,6 +2990,24 @@ impl SidcraftApp {
                             ui.add_space(10.0);
 
                             // Duration
+                            let (length_md5, length_subsong) = match self.export_tab {
+                                ExportTab::File => (
+                                    self.export_file_sid
+                                        .as_ref()
+                                        .map(|sid| sid.md5.clone()),
+                                    self.export_file_subsong,
+                                ),
+                                ExportTab::Playlist => (None, 1),
+                                ExportTab::Current => (
+                                    Some(self.sid_file.md5.clone()),
+                                    self.export_settings.subsong,
+                                ),
+                            };
+                            let hvsc_length = length_md5
+                                .as_deref()
+                                .and_then(|md5| {
+                                    self.hvsc_browser.song_duration(md5, length_subsong)
+                                });
                             ui.horizontal(|ui| {
                                 ui.add_sized(
                                     [110.0, 18.0],
@@ -2733,7 +3030,7 @@ impl SidcraftApp {
                                         .color(t.text_muted),
                                 );
 
-                                if let Some(d) = self.hvsc_browser.song_duration(&self.sid_file.md5, self.export_settings.subsong) {
+                                if let Some(d) = hvsc_length {
                                     let hsecs = d.as_secs();
                                     if secondary_button(
                                         ui,
@@ -2875,65 +3172,63 @@ impl SidcraftApp {
                             }
                         });
 
-                        // ── Export Render / Progress ────────────────────────
-                        let has_track = !self.sid_file.name.is_empty();
-
-                        if let Some(ref progress) = self.export_progress {
-                            let frac = progress.fraction();
-                            settings_card(ui, &t, "Exporting Audio…", |ui| {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 12.0),
-                                    Sense::hover(),
-                                );
-                                let track = Rect::from_center_size(
-                                    rect.center(),
-                                    vec2(rect.width(), 6.0),
-                                );
-                                ui.painter().rect_filled(track, CornerRadius::same(3), t.hover);
-                                let fill = Rect::from_min_size(
-                                    track.min,
-                                    vec2(track.width() * frac, track.height()),
-                                );
-                                ui.painter().rect_filled(fill, CornerRadius::same(3), t.accent);
-
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{:.1}% rendered", frac * 100.0))
-                                            .font(theme::mono(12.0))
-                                            .color(t.text),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if secondary_button(ui, &t, "Cancel").clicked() {
-                                            progress.cancel.store(true, Ordering::Relaxed);
-                                        }
-                                    });
-                                });
-                            });
-                        } else {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if has_track {
-                                    let export_label = format!("Export to {}…", self.export_settings.format.label());
-                                    if primary_button(ui, &t, &export_label).clicked() {
-                                        self.start_export();
-                                    }
-                                } else {
-                                    let font = theme::medium(12.5);
-                                    let label = "Export…";
-                                    let w = text_width(ui, label, &font) + 26.0;
-                                    let (rect, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-                                    ui.painter().rect_filled(rect, CornerRadius::same(7), t.hover);
-                                    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, font, t.text_faint);
-                                    ui.add_space(10.0);
-                                    ui.label(
-                                        RichText::new("Open a SID file first from File or Home.")
-                                            .font(theme::regular(12.0))
-                                            .color(t.text_faint),
-                                    );
-                                }
-                            });
+                        // ── Export Render ──────────────────────────────────
+                        let (can_export, mut export_label) = match self.export_tab {
+                            ExportTab::Current => (
+                                !self.sid_file.name.is_empty(),
+                                format!("Export to {}…", self.export_settings.format.label()),
+                            ),
+                            ExportTab::File => (
+                                self.export_file_sid.is_some(),
+                                format!("Export to {}…", self.export_settings.format.label()),
+                            ),
+                            ExportTab::Playlist => (
+                                !self.export_playlist_entries.is_empty(),
+                                format!(
+                                    "Export playlist ({} track{})…",
+                                    self.export_playlist_entries.len(),
+                                    if self.export_playlist_entries.len() == 1 { "" } else { "s" }
+                                ),
+                            ),
+                        };
+                        if self.export_running() {
+                            export_label = "Export running…".to_string();
                         }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if can_export && !self.export_running() {
+                                if primary_button(ui, &t, &export_label).clicked() {
+                                    self.start_export();
+                                }
+                            } else {
+                                let font = theme::medium(12.5);
+                                let w = text_width(ui, &export_label, &font) + 26.0;
+                                let (rect, _) =
+                                    ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), t.hover);
+                                ui.painter().text(
+                                    rect.center(),
+                                    Align2::CENTER_CENTER,
+                                    &export_label,
+                                    font,
+                                    t.text_faint,
+                                );
+                                ui.add_space(10.0);
+                                let hint = match self.export_tab {
+                                    ExportTab::Current => {
+                                        "Open a SID file first from File or Home."
+                                    }
+                                    ExportTab::File => "Choose a SID file above first.",
+                                    ExportTab::Playlist => "Choose a non-empty playlist above.",
+                                };
+                                ui.label(
+                                    RichText::new(hint)
+                                        .font(theme::regular(12.0))
+                                        .color(t.text_faint),
+                                );
+                            }
+                        });
                     });
             });
     }

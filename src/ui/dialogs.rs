@@ -578,6 +578,183 @@ impl SidcraftApp {
         }
     }
 
+    /// Progress and result dialog for single-track and playlist exports.
+    pub(super) fn export_job_window(&mut self, ctx: &egui::Context) {
+        let t = Tokens::get(ctx);
+        let job = self.export_job.clone();
+        let (title, running) = match &job {
+            ExportJob::Idle => return,
+            ExportJob::Running { .. } => ("Exporting audio…", true),
+            ExportJob::Finished(report) => {
+                if report.cancelled {
+                    ("Export cancelled", false)
+                } else if report.failures.is_empty() {
+                    ("Export complete", false)
+                } else {
+                    ("Export finished with problems", false)
+                }
+            }
+        };
+
+        let mut open = true;
+        let mut acknowledged = false;
+        let mut cancel_requested = false;
+        let mut open_folder = None;
+
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(16)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+				ui.set_max_height(120.0);
+                match &job {
+                    ExportJob::Running {
+                        total,
+                        done,
+                        current,
+                        failed,
+                        destination,
+                        progress,
+                        ..
+                    } => {
+                        // `done` already counts a finished track, so only add
+                        // the current track's fraction while it is rendering.
+                        let current_fraction = if progress.is_done() {
+                            0.0
+                        } else {
+                            progress.fraction()
+                        };
+                        let fraction = if *total == 0 {
+                            1.0
+                        } else {
+                            ((*done as f32 + current_fraction) / *total as f32).clamp(0.0, 1.0)
+                        };
+                        ui.label(
+                            RichText::new(format!("Rendering “{current}”"))
+                                .font(theme::medium(12.5))
+                                .color(t.text),
+                        );
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::ProgressBar::new(fraction)
+                                .show_percentage()
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(6.0);
+                        let failures = if *failed > 0 {
+                            format!(" — {failed} failed")
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            RichText::new(format!("{} / {} tracks{failures}", done, total))
+                                .font(theme::regular(11.0))
+                                .color(t.text_muted),
+                        );
+                        ui.label(
+                            RichText::new(destination.display().to_string())
+                                .font(theme::mono(10.5))
+                                .color(t.text_faint),
+                        );
+                        ui.add_space(12.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if secondary_button(ui, &t, "Cancel").clicked() {
+                                cancel_requested = true;
+                            }
+                        });
+                    }
+                    ExportJob::Finished(report) => {
+                        let summary = if report.cancelled {
+                            format!(
+                                "Export cancelled after {} of {} track{}.",
+                                report.succeeded,
+                                report.total,
+                                if report.total == 1 { "" } else { "s" }
+                            )
+                        } else if report.failures.is_empty() {
+                            format!(
+                                "Exported {} track{} successfully.",
+                                report.succeeded,
+                                if report.succeeded == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            format!(
+                                "Exported {} of {} tracks; {} failed.",
+                                report.succeeded,
+                                report.total,
+                                report.failures.len()
+                            )
+                        };
+                        ui.label(
+                            RichText::new(summary)
+                                .font(theme::semibold(13.0))
+                                .color(t.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(report.destination.display().to_string())
+                                .font(theme::mono(10.5))
+                                .color(t.text_faint),
+                        );
+
+                        if !report.failures.is_empty() {
+                            ui.add_space(8.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(140.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for failure in &report.failures {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}: {}",
+                                                failure.name, failure.error
+                                            ))
+                                            .font(theme::regular(11.0))
+                                            .color(t.accent_text),
+                                        );
+                                    }
+                                });
+                        }
+
+                        ui.add_space(10.0);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if primary_button(ui, &t, "Open folder").clicked() {
+                                open_folder = Some(report.destination.clone());
+                            }
+                            if secondary_button(ui, &t, "Close").clicked() {
+                                acknowledged = true;
+                            }
+                        });
+                    }
+                    ExportJob::Idle => {}
+                }
+            });
+
+        if cancel_requested
+            && let ExportJob::Running { cancel, .. } = &self.export_job
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(dir) = open_folder
+            && let Err(error) = crate::update::open_path(&dir)
+        {
+            self.set_status(format!("Could not open export folder: {error}"));
+        }
+        // A running job cannot be dismissed: the dialog reappears until it ends.
+        if acknowledged || (!open && !running) {
+            self.export_job = ExportJob::Idle;
+        }
+    }
+
     /// Progress dialog for downloading the Kokoro-82M repository into the
     /// model folder selected in Settings.
     pub(super) fn dj_download_window(&mut self, ctx: &egui::Context) {
