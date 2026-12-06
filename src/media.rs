@@ -122,6 +122,8 @@ impl MediaSession {
             display_name: "SidCraft",
             #[cfg(target_os = "windows")]
             hwnd: Some(hwnd),
+            #[cfg(not(target_os = "windows"))]
+            hwnd: None,
         };
 
         let mut controls = match MediaControls::new(config) {
