@@ -1981,30 +1981,44 @@ impl SidcraftApp {
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
+                                    let row_width = ui.available_width();
+                                    let controls_reserve = 132.0;
+                                    let text_width = (row_width - controls_reserve).max(60.0);
+                                    ui.set_width(row_width);
                                     ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(entry.label())
-                                                    .font(theme::semibold(13.0))
-                                                    .color(t.text),
-                                            );
-                                            let detail = format!(
-                                                "{}  ·  subsong {}{}",
-                                                entry.path,
-                                                entry.subsong,
-                                                if plays > 1 {
-                                                    format!("  ·  played {plays}×")
-                                                } else {
-                                                    String::new()
-                                                }
-                                            );
-                                            ui.label(
-                                                RichText::new(detail)
-                                                    .font(theme::regular(10.5))
-                                                    .color(t.text_faint),
-                                            );
-                                        });
+                                        ui.allocate_ui_with_layout(
+                                            vec2(text_width, 0.0),
+                                            Layout::top_down(Align::LEFT),
+                                            |ui| {
+                                                ui.set_max_width(text_width);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(entry.label())
+                                                            .font(theme::semibold(13.0))
+                                                            .color(t.text),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                let detail = format!(
+                                                    "{}  ·  subsong {}{}",
+                                                    entry.path,
+                                                    entry.subsong,
+                                                    if plays > 1 {
+                                                        format!("  ·  played {plays}×")
+                                                    } else {
+                                                        String::new()
+                                                    }
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(detail)
+                                                            .font(theme::regular(10.5))
+                                                            .color(t.text_faint),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            },
+                                        );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if let Some(stars) = rating_stars(ui, &t, stars) {
                                                 self.library.set_rating(&entry.md5, stars);
