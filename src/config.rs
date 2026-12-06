@@ -13,6 +13,10 @@ use subtle::ConstantTimeEq;
 #[derive(Parser, Debug, Clone)]
 #[command(name = "sidcraft", about = "SidCraft SID player with LAN audio streaming & remote control")]
 pub struct CliArgs {
+    /// Render audio without opening the GUI.
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
     /// Optional SID tune (.sid/.mus) or playlist (.m3u) file to open on startup.
     pub file: Option<PathBuf>,
 
@@ -43,10 +47,67 @@ pub struct CliArgs {
     pub allow_ip: Vec<IpNet>,
 }
 
+/// Headless command-line actions that exit without opening the window.
+#[derive(clap::Subcommand, Debug, Clone)]
+pub enum CliCommand {
+    /// Render a SID tune or playlist to WAV/FLAC/MP3.
+    Render(RenderArgs),
+}
+
+/// Arguments for `sidcraft render`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct RenderArgs {
+    /// SID tune (.sid/.mus) or playlist (.m3u) to render.
+    pub input: PathBuf,
+
+    /// Output directory (defaults to the input file's folder).
+    #[arg(short, long)]
+    pub output: Option<PathBuf>,
+
+    /// Subsong to render (defaults to the tune's start song).
+    #[arg(long)]
+    pub subsong: Option<u16>,
+
+    /// Render duration in seconds (ignored when HVSC song lengths are known).
+    #[arg(long, default_value_t = 180.0)]
+    pub duration: f32,
+
+    /// Write a WAV file (the default).
+    #[arg(long)]
+    pub wav: bool,
+
+    /// Write a FLAC file (requires ffmpeg).
+    #[arg(long)]
+    pub flac: bool,
+
+    /// Write an MP3 file (requires ffmpeg).
+    #[arg(long)]
+    pub mp3: bool,
+
+    /// MP3 bitrate in kbps.
+    #[arg(long, default_value_t = 192)]
+    pub mp3_bitrate: u32,
+}
+
+impl RenderArgs {
+    /// The format selected by the flags; WAV when none is given.
+    pub fn format(&self) -> crate::engine::export::ExportFormat {
+        use crate::engine::export::ExportFormat;
+        if self.flac {
+            ExportFormat::Flac
+        } else if self.mp3 {
+            ExportFormat::Mp3
+        } else {
+            ExportFormat::Wav
+        }
+    }
+}
+
 /// Validated runtime server configuration shared across stream & control servers.
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     pub file: Option<PathBuf>,
+    pub render: Option<RenderArgs>,
     pub stream_addr: SocketAddr,
     pub control_addr: SocketAddr,
     pub token: Option<String>,
@@ -69,6 +130,10 @@ impl ServerConfig {
 
         Ok(Self {
             file: args.file,
+            render: match args.command {
+                Some(CliCommand::Render(args)) => Some(args),
+                None => None,
+            },
             stream_addr: SocketAddr::new(args.stream_bind, args.stream_port),
             control_addr: SocketAddr::new(args.control_bind, args.control_port),
             token,
@@ -174,6 +239,7 @@ mod tests {
     #[test]
     fn token_disabled_by_default_allows_all() {
         let cfg = ServerConfig::from_args(CliArgs {
+            command: None,
             file: None,
             stream_bind: "0.0.0.0".parse().expect("valid ip"),
             stream_port: 6581,
@@ -191,6 +257,7 @@ mod tests {
     #[test]
     fn token_verification_is_constant_time_and_exact_when_set() {
         let cfg = ServerConfig::from_args(CliArgs {
+            command: None,
             file: None,
             stream_bind: "0.0.0.0".parse().expect("valid ip"),
             stream_port: 6581,
@@ -212,6 +279,7 @@ mod tests {
     fn cidr_allowlist_filters_ips_and_unmaps_v6() {
         let net: IpNet = "192.168.1.0/24".parse().expect("valid cidr");
         let cfg = ServerConfig::from_args(CliArgs {
+            command: None,
             file: None,
             stream_bind: "0.0.0.0".parse().expect("valid ip"),
             stream_port: 6581,

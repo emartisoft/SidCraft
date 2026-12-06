@@ -10,6 +10,7 @@ mod control;
 mod csdb;
 mod engine;
 mod favourites;
+mod media;
 mod player;
 mod startup;
 mod stream;
@@ -26,10 +27,15 @@ use engine::config::Config;
 use engine::dj::ModelDownloadProgress;
 use engine::export::{ExportFormat, ExportProgress, ExportSettings};
 use engine::hvsc::{
-    HvscBrowser, HvscCollectionFilter, HvscDownloadProgress, HvscEntry, normalize_mirror_location,
+    HvscBrowser, HvscCollectionFilter, HvscDownloadProgress, HvscEntry, StilEntry,
+    normalize_mirror_location,
 };
+use engine::library::Library;
+use engine::sid_meta::{SidMeta, SidMetaIndex};
+use engine::sidid::SidIdDb;
+use rand::seq::SliceRandom;
 use engine::player::{
-    FilterInfo, NoteSample, SamplingMethod, SharedPlayer, VoiceInfo, create_shared_player,
+    FilterInfo, NoteSample, SamplingMethod, SharedPlayer, VoiceInfo,
     lock_player, try_lock_player,
 };
 use engine::playlist::{self, extract_filename, Playlist};
@@ -66,6 +72,7 @@ pub enum View {
     Home,
     Player,
     Playlist,
+    History,
     Hvsc,
     RandomList,
     Export,
@@ -86,6 +93,7 @@ impl View {
             Self::Home => "Home",
             Self::Player => "Player",
             Self::Playlist => "Playlist",
+            Self::History => "History",
             Self::Hvsc => "HVSC",
             Self::RandomList => "Random List",
             Self::Export => "Export",
@@ -99,6 +107,7 @@ impl View {
             Self::Home => "home",
             Self::Player => "music",
             Self::Playlist => "list",
+            Self::History => "clock",
             Self::Hvsc => "globe",
             Self::RandomList => "shuffle",
             Self::Export => "save",
@@ -112,6 +121,7 @@ impl View {
             Self::Home => "Overview and recent tunes",
             Self::Player => "Now playing, visualiser and transport",
             Self::Playlist => "Tracks, subsongs and playlist file",
+            Self::History => "Recently played tunes, ratings and play counts",
             Self::Hvsc => "Search and browse the High Voltage SID Collection",
             Self::RandomList => "Build a random playlist from HVSC collections",
             Self::Export => "Render a tune, SID file or playlist to WAV, FLAC or MP3",
@@ -140,11 +150,21 @@ pub enum VizMode {
     Filter,
     /// Envelope curves coloured by ADSR stage.
     Adsr,
+    /// Scrolling raster bars in the C64 palette.
+    RasterBars,
+    /// Animated plasma effect.
+    Plasma,
+    /// Perspective starfield.
+    Starfield,
+    /// Scrolling C64 checkerboard.
+    Checkerboard,
+    /// Live SID register dump ($D400–$D418).
+    Registers,
 }
 
 impl VizMode {
     /// Every visualiser, in the order shown in the pickers.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 13] = [
         Self::Scope,
         Self::Vu,
         Self::Spectrum,
@@ -153,6 +173,11 @@ impl VizMode {
         Self::PianoRoll,
         Self::Filter,
         Self::Adsr,
+        Self::RasterBars,
+        Self::Plasma,
+        Self::Starfield,
+        Self::Checkerboard,
+        Self::Registers,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -165,6 +190,11 @@ impl VizMode {
             Self::PianoRoll => "Piano roll",
             Self::Filter => "Filter",
             Self::Adsr => "ADSR",
+            Self::RasterBars => "Raster bars",
+            Self::Plasma => "Plasma",
+            Self::Starfield => "Starfield",
+            Self::Checkerboard => "Checkerboard",
+            Self::Registers => "SID registers",
         }
     }
 
@@ -178,6 +208,11 @@ impl VizMode {
             Self::PianoRoll => "pianoroll",
             Self::Filter => "filter",
             Self::Adsr => "adsr",
+            Self::RasterBars => "rasterbars",
+            Self::Plasma => "plasma",
+            Self::Starfield => "starfield",
+            Self::Checkerboard => "checkerboard",
+            Self::Registers => "registers",
         }
     }
 
@@ -361,10 +396,17 @@ impl DjAnnounceAnimation {
     }
 }
 
+/// State behind the STIL comment modal. The comment is shown on demand so it
+/// does not push the Properties list down for every tune.
+#[derive(Clone, Debug)]
+pub struct StilCommentDialog {
+    pub title: String,
+    pub comment: String,
+}
+
 /// State behind the "Releases Using This SID" dialog.
 #[derive(Clone, Debug)]
-pub struct CsdbReleasesDialog {
-    /// HVSC path sent to CSDb, e.g. `/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid`.
+pub struct CsdbReleasesDialog {    /// HVSC path sent to CSDb, e.g. `/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid`.
     pub sid_path: String,
     pub releases: Vec<SidRelease>,
     pub loading: bool,
@@ -627,6 +669,99 @@ fn hvsc_sid_path(source: &str) -> Option<String> {
     }
 }
 
+/// Returns the folder behind a `file://` mirror location, if it exists.
+///
+/// Remote HTTP(S) mirrors return `None`; header-based random filters only work
+/// against a local HVSC tree.
+fn local_hvsc_root(location: &str) -> Option<PathBuf> {
+    let trimmed = location.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return None;
+    }
+    let path = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let path = PathBuf::from(path);
+    path.is_dir().then_some(path)
+}
+
+/// Parses the Random List year filter: `1990`, `1985-1995`, or empty for any.
+fn parse_year_range(text: &str) -> Result<Option<(u16, u16)>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("“{text}” is not a year or year range"))
+    };
+    match text.split_once('-') {
+        Some((start, end)) => {
+            let (start, end) = (parse(start)?, parse(end)?);
+            Ok(Some((start.min(end), start.max(end))))
+        }
+        None => {
+            let year = parse(text)?;
+            Ok(Some((year, year)))
+        }
+    }
+}
+
+/// Whether one SID path passes the Random List header filters.
+///
+/// `header_filters` lists whether any filter that needs header metadata is
+/// active, so a missing index entry excludes the tune instead of leaking
+/// remote-mirror results into a local-only filter.
+#[allow(clippy::too_many_arguments)]
+fn random_path_matches(
+    path: &str,
+    meta: Option<&SidMeta>,
+    composer: &str,
+    year: Option<(u16, u16)>,
+    chips: u8,
+    psid_only: bool,
+    rsid_only: bool,
+    video: u8,
+) -> bool {
+    if !composer.trim().is_empty() {
+        let letter = composer.trim().to_ascii_uppercase();
+        let normalized = path.replace('\\', "/").to_ascii_uppercase();
+        let needle = format!("/MUSICIANS/{letter}/");
+        let at_root = normalized.starts_with(&needle) || normalized.contains(&needle);
+        if !at_root {
+            return false;
+        }
+    }
+
+    if year.is_none() && chips == 0 && !psid_only && !rsid_only && video == 0 {
+        return true;
+    }
+
+    let Some(meta) = meta else {
+        return false;
+    };
+    if let Some((start, end)) = year {
+        if !meta.year.is_some_and(|year| (start..=end).contains(&year)) {
+            return false;
+        }
+    }
+    if chips != 0 && meta.chips != chips {
+        return false;
+    }
+    if psid_only && meta.magic != "PSID" {
+        return false;
+    }
+    if rsid_only && meta.magic != "RSID" {
+        return false;
+    }
+    match video {
+        1 if !meta.pal => return false,
+        2 if meta.pal => return false,
+        _ => {}
+    }
+    true
+}
+
 /// Whether a tune source can be downloaded again from an HVSC mirror.
 ///
 /// Local files and local HVSC folder roots are deliberately excluded: the
@@ -722,6 +857,10 @@ pub struct SidcraftApp {
     voice_infos: Vec<VoiceInfo>,
     /// Current filter configuration per SID chip.
     filter_infos: Vec<FilterInfo>,
+    /// Last written value of every SID register, for the register viewer.
+    registers: Vec<[u8; 25]>,
+    /// Previous frame's registers, used to highlight fresh writes.
+    registers_prev: Vec<[u8; 25]>,
     /// ADSR stage history per voice.
     envelope_states: Vec<Vec<u8>>,
     /// Raw envelope curves used by the ADSR view.
@@ -854,6 +993,8 @@ pub struct SidcraftApp {
     /// Last alpha actually sent to the OS, to avoid redundant Win32 calls.
     #[cfg(not(target_arch = "wasm32"))]
     last_window_alpha: Option<u8>,
+    /// OS media session (SMTC / MPRIS / Now Playing) for media keys and overlay.
+    media_session: crate::media::MediaSession,
     pub viz_mode: VizMode,
     /// Last measured height of the player card, used to centre it vertically.
     player_card_height: f32,
@@ -878,6 +1019,24 @@ pub struct SidcraftApp {
     pub show_about: bool,
     pub global_search: String,
     config: Config,
+
+    // Ratings, play history and metadata
+    library: Library,
+    /// Parsed SIDId signatures, loaded the first time a tune is inspected.
+    sidid: Option<SidIdDb>,
+    /// Playroutine identified for the currently loaded SID.
+    active_player_name: Option<String>,
+    /// Header metadata for a local HVSC folder, used by the random filters.
+    sid_meta_index: Option<Arc<SidMetaIndex>>,
+    /// STIL comment shown in a modal dialog, when the user asks for it.
+    pub stil_comment: Option<StilCommentDialog>,
+    /// Random List filters that need a local HVSC folder to answer.
+    pub random_composer: String,
+    pub random_year: String,
+    pub random_chip_filter: u8,
+    pub random_format_psid: bool,
+    pub random_format_rsid: bool,
+    pub random_video: u8,
 
     // UI state
     pub show_hvsc_mirror_editor: bool,
@@ -991,18 +1150,30 @@ fn startup_playlist(config: &Config) -> (Playlist, PathBuf) {
     (playlist, active)
 }
 
-/// Loads the first entry of `playlist`, or a silent stub when the playlist is
-/// empty or its first file cannot be read.
-fn first_playlist_tune(
+/// Loads the playlist entry remembered by the resume setting, falling back to
+/// the first entry. Only the track is restored, not the exact playback offset.
+fn startup_playlist_tune(
+    config: &Config,
     playlist: &Playlist,
     mirror_location: &str,
 ) -> (SidFile, u16, Option<String>) {
-    let Some(entry) = playlist.entries.first() else {
+    let index = config
+        .last_playlist_index
+        .filter(|index| *index < playlist.len())
+        .unwrap_or(0);
+    let Some(entry) = playlist.entries.get(index).or_else(|| playlist.entries.first()) else {
         return (SidFile::silent(), 1, None);
     };
     match entry.load_with_mirror(mirror_location) {
         Ok(sid) => {
-            let song = entry.subsong.unwrap_or(sid.start_song);
+            let song = entry
+                .subsong
+                .or_else(|| {
+                    (config.last_playlist_index == Some(index))
+                        .then_some(config.last_subsong)
+                        .flatten()
+                })
+                .unwrap_or(sid.start_song);
             (sid, song, Some(entry.source.clone()))
         }
         Err(_) => (SidFile::silent(), 1, None),
@@ -1035,6 +1206,7 @@ impl SidcraftApp {
         player_handle.set_egui_ctx(ctx.clone());
         startup::set_wakeup(move || ctx.request_repaint());
         let config = Config::load();
+        let library = Library::load();
         let active_mirror_location = config.active_hvsc_mirror().location.clone();
         // Remembered filter model: 6581 chips use the EKV transistor model
         // when the user turned it on in Settings or the player panel.
@@ -1085,10 +1257,10 @@ impl SidcraftApp {
                             "Could not open {}: {e}; continuing with the playlist",
                             path.display()
                         ));
-                        first_playlist_tune(&playlist, &active_mirror_location)
+                        startup_playlist_tune(&config, &playlist, &active_mirror_location)
                     }
                 },
-                None => first_playlist_tune(&playlist, &active_mirror_location),
+                None => startup_playlist_tune(&config, &playlist, &active_mirror_location),
             };
 
         let audio = match AudioOutput::probe() {
@@ -1122,22 +1294,29 @@ impl SidcraftApp {
         // don't emulate, broken file, ...). Never abort startup for that: fall
         // back to the silent stub and let `load_sid_direct` below report the
         // failure in the status bar while the rest of the app stays usable.
-        let player = match create_shared_player(
+        let player_options = engine::player::PlayerOptions {
+            video_standard: config.video_standard_override(),
+            pan_positions: config.pan_positions(sid_file.sid_count()),
+            pan_from_file: config.pan_mode == "auto",
+        };
+        let player = match engine::player::create_shared_player_with_options(
             &sid_file,
             initial_song,
             sample_rate,
             None,
             sampling_method,
+            player_options.clone(),
         ) {
             Ok(player) => player,
             Err(e) => {
                 eprintln!("Initial player creation failed: {e}");
-                create_shared_player(
+                engine::player::create_shared_player_with_options(
                     &SidFile::silent(),
                     1,
                     sample_rate,
                     None,
                     sampling_method,
+                    player_options,
                 )
                 .expect("silent player creation failed")
             }
@@ -1155,22 +1334,36 @@ impl SidcraftApp {
         let fade_handle = Arc::clone(&track_fade);
         let voice_active_audio = Arc::clone(&player_handle.voice_active);
         let mut pcm_mixer = audio_broadcast.create_mixer(sample_rate);
-        let stream = match audio.start(move |data| {
-            // Fill the buffer first: `fill_buffer` overwrites every sample, so
-            // the gain/mute stage has to run afterwards or it would be lost.
-            // Use `try_lock` so a background seek/load never blocks the OS audio thread.
+        let mut dj_mono = Vec::<f32>::new();
+        let mut dj_before = Vec::<f32>::new();
+        let stream = match audio.start(move |left: &mut [f32], right: &mut [f32]| {
+            let frames = left.len().min(right.len());
             let mut paused = true;
             if let Some(mut p) = try_lock_player(&player_audio) {
                 paused = p.is_paused();
-                p.fill_buffer(data);
+                p.fill_buffer_stereo(left, right);
             } else {
-                data.fill(0.0);
+                left[..frames].fill(0.0);
+                right[..frames].fill(0.0);
             }
-            // Mix the DJ voice over the music. The mixer also ducks the SID
-            // output while it speaks, so the tune keeps playing underneath.
+            // Mix the mono DJ voice over the music. The mixer ducks the SID
+            // output while it speaks; the resulting mono delta is applied to
+            // both stereo channels so the per-SID panning is preserved.
             let mut speaking = false;
             if let Ok(mut mixer) = dj_mixer.try_lock() {
-                mixer.mix(data, paused);
+                dj_mono.resize(frames, 0.0);
+                dj_before.resize(frames, 0.0);
+                for frame in 0..frames {
+                    let mono = (left[frame] + right[frame]) * 0.5;
+                    dj_before[frame] = mono;
+                    dj_mono[frame] = mono;
+                }
+                mixer.mix(&mut dj_mono, paused);
+                for frame in 0..frames {
+                    let delta = dj_mono[frame] - dj_before[frame];
+                    left[frame] = (left[frame] + delta).clamp(-0.999_5, 0.999_5);
+                    right[frame] = (right[frame] + delta).clamp(-0.999_5, 0.999_5);
+                }
                 speaking = mixer.is_speaking();
             }
             voice_active_audio.store(speaking, Ordering::Relaxed);
@@ -1181,12 +1374,15 @@ impl SidcraftApp {
                 *vol_handle.lock().unwrap_or_else(|e| e.into_inner()) * fade
             };
             if vol != 1.0 {
-                for s in data.iter_mut() {
-                    *s *= vol;
+                for sample in left[..frames].iter_mut() {
+                    *sample *= vol;
+                }
+                for sample in right[..frames].iter_mut() {
+                    *sample *= vol;
                 }
             }
             // Broadcast mixed stereo s16le PCM to HTTP stream listeners without blocking.
-            pcm_mixer.push_mono(data);
+            pcm_mixer.push_stereo(left, right);
         }) {
             Ok(s) => Some(s),
             Err(e) => {
@@ -1246,6 +1442,8 @@ impl SidcraftApp {
             note_history: Vec::new(),
             voice_infos: Vec::new(),
             filter_infos: Vec::new(),
+            registers: Vec::new(),
+            registers_prev: Vec::new(),
             envelope_states: Vec::new(),
             envelope_curves: Vec::new(),
             voice_mutes: vec![false; sid_count * 3],
@@ -1331,6 +1529,7 @@ impl SidcraftApp {
             window_handle: None,
             #[cfg(not(target_arch = "wasm32"))]
             last_window_alpha: None,
+            media_session: crate::media::MediaSession::new(),
             viz_mode: VizMode::from_config(&config.viz_mode),
             player_card_height: 520.0,
             dj_announce_anim: DjAnnounceAnimation::default(),
@@ -1345,6 +1544,17 @@ impl SidcraftApp {
             show_about: false,
             global_search: String::new(),
             config,
+            library,
+            sidid: None,
+            active_player_name: None,
+            sid_meta_index: None,
+            stil_comment: None,
+            random_composer: String::new(),
+            random_year: String::new(),
+            random_chip_filter: 0,
+            random_format_psid: false,
+            random_format_rsid: false,
+            random_video: 0,
             show_hvsc_mirror_editor: false,
             hvsc_mirror_editor: HvscMirrorEditor::default(),
             hvsc_mirror_editor_error: None,
@@ -1397,6 +1607,20 @@ impl SidcraftApp {
                     p.toggle_pause();
                 }
             }
+        }
+
+        // Attach OS media controls (SMTC / MPRIS / Now Playing) for media keys.
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd = app.window_handle.as_ref().and_then(|h| match h {
+                raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+                _ => None,
+            });
+            app.media_session.attach(hwnd, app.player_handle.cmd_tx.clone());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            app.media_session.attach(None, app.player_handle.cmd_tx.clone());
         }
         if let Some(error) = startup_error {
             app.set_status(error);
@@ -1766,6 +1990,13 @@ impl SidcraftApp {
             if chip_override.is_some() {
                 p.switch_chip_model(0); // sync if needed
             }
+            // Apply the persisted PAL/NTSC and stereo-pan preferences before the
+            // new tune is loaded, so timer and audio setup use them immediately.
+            p.set_video_standard(self.config.video_standard_override());
+            match self.config.pan_positions(sid.sid_count()) {
+                Some(positions) => p.set_pan_positions(positions),
+                None => p.set_pan_auto(true),
+            }
             p.load_sid_file(&sid, subsong).map_err(|e| e.to_string())
         };
 
@@ -1801,6 +2032,29 @@ impl SidcraftApp {
                 self.envelope_curves.clear();
                 self.set_status(format!("Playing: {}", sid.name));
                 self.sid_file = sid;
+                // Identify the playroutine from the payload the first time a
+                // tune is loaded; the signature table is static.
+                if self.sidid.is_none() {
+                    self.sidid = Some(SidIdDb::load_best(None));
+                }
+                self.active_player_name = self
+                    .sidid
+                    .as_ref()
+                    .and_then(|db| db.identify(&self.sid_file.data));
+                // Remember the play for ratings, play counts and the history.
+                if !self.sid_file.md5.is_empty() {
+                    let path = self.current_source.clone().unwrap_or_default();
+                    let title = self.sid_file.name.clone();
+                    let artist = self.sid_file.author.clone();
+                    self.library.record_play(
+                        &self.sid_file.md5,
+                        &path,
+                        subsong,
+                        &title,
+                        &artist,
+                    );
+                    self.library.save_if_dirty();
+                }
                 self.dj.announce(
                     &self.sid_file.name,
                     &self.sid_file.author,
@@ -1874,6 +2128,12 @@ impl SidcraftApp {
             self.export_settings.subsong = song;
             self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
             self.set_status(format!("Subsong: {}/{}", song, self.total_songs));
+            if self.config.resume_last_track
+                && self.config.last_playlist_index == Some(self.selected_playlist_idx)
+            {
+                self.config.last_subsong = Some(song);
+                self.config.save();
+            }
             self.dj.announce(
                 &self.sid_file.name,
                 &self.sid_file.author,
@@ -1911,6 +2171,21 @@ impl SidcraftApp {
         });
     }
 
+    /// Pushes the persisted PAL/NTSC and stereo-pan preferences into the live
+    /// player. The video standard takes effect on the next load, which keeps a
+    /// running tune from changing tempo mid-note.
+    pub fn apply_audio_preferences(&mut self) {
+        let count = self.chip_models.len().max(1);
+        let pal = self.config.video_standard_override();
+        let pans = self.config.pan_positions(count);
+        let mut player = lock_player(&self.player);
+        player.set_video_standard(pal);
+        match pans {
+            Some(positions) => player.set_pan_positions(positions),
+            None => player.set_pan_auto(true),
+        }
+    }
+
     pub fn play_playlist_index(&mut self, idx: usize) {
         self.track_gap_until = None;
         if idx >= self.playlist.len() {
@@ -1923,6 +2198,11 @@ impl SidcraftApp {
             Ok(sid) => {
                 let song = entry.subsong.unwrap_or(sid.start_song);
                 self.load_sid_direct(sid, Some(song), Some(entry.source));
+                if self.config.resume_last_track {
+                    self.config.last_playlist_index = Some(idx);
+                    self.config.last_subsong = Some(song);
+                    self.config.save();
+                }
             }
             Err(e) => {
                 self.set_status(format!("Playlist load err: {e}"));
@@ -2060,6 +2340,34 @@ impl SidcraftApp {
                     self.play_playlist_index(index);
                 }
             }
+        }
+    }
+
+    /// Maps an OS media key (or Now Playing control) onto the player queue.
+    ///
+    /// The same queue the WebSocket control server drains is used, so the media
+    /// key behaves exactly like the in-app transport buttons.
+    pub fn media_command(&mut self, command: media::MediaCommand) {
+        if crate::media::send_media_command(&self.player_handle.cmd_tx, command) {
+            self.set_status(format!("Media: {}", command.label()));
+        }
+    }
+
+    /// Returns the metadata the OS media session should show for the current
+    /// tune, together with the playback state it should reflect.
+    pub fn now_playing(&mut self) -> media::NowPlaying {
+        let playing = !self.paused;
+        media::NowPlaying {
+            md5: self.sid_file.md5.clone(),
+            title: if !self.sid_file.name.is_empty() {
+                self.sid_file.name.clone()
+            } else if let Some(entry) = self.playlist.entries.get(self.selected_playlist_idx) {
+                entry.display_name.clone()
+            } else {
+                String::new()
+            },
+            artist: self.sid_file.author.clone(),
+            playing,
         }
     }
 
@@ -2549,6 +2857,12 @@ impl SidcraftApp {
     /// written.
     pub fn create_playlist(&mut self, name: &str) -> bool {
         self.new_playlist_error = None;
+        if playlist::is_protected_playlist_name(name) {
+            let message = "This playlist name is reserved and cannot be used.".to_string();
+            self.new_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
         let path = playlist::new_playlist_path(name);
         if path.exists() {
             let message = format!(
@@ -2589,19 +2903,66 @@ impl SidcraftApp {
             self.fail_random_list("Enter a name for the random playlist.");
             return;
         }
+        if playlist::is_protected_playlist_name(&name) {
+            self.fail_random_list("This playlist name is reserved and cannot be used.");
+            return;
+        }
+        if playlist::is_protected_playlist_name(&name) {
+            self.fail_random_list("This playlist name is reserved and cannot be used.");
+            return;
+        }
         if !self.random_collections.any() {
             self.fail_random_list("Select at least one collection: Demos, Games or Musicians.");
             return;
         }
 
         let count = self.random_track_count.clamp(5, 100) as usize;
-        let paths = self
-            .hvsc_browser
-            .random_paths(self.random_collections, count);
-        if paths.is_empty() {
-            self.fail_random_list("No HVSC tunes are available for the selected collections.");
+        let psid_only = self.random_format_psid && !self.random_format_rsid;
+        let rsid_only = self.random_format_rsid && !self.random_format_psid;
+        let year = match parse_year_range(&self.random_year) {
+            Ok(year) => year,
+            Err(message) => {
+                self.fail_random_list(&message);
+                return;
+            }
+        };
+        let wants_headers =
+            year.is_some() || self.random_chip_filter != 0 || psid_only || rsid_only || self.random_video != 0;
+        if wants_headers && !self.has_local_hvsc() {
+            self.fail_random_list(
+                "Year, chip count, PSID/RSID and PAL/NTSC filters need a local HVSC folder. \
+                 Pick one in Settings, or clear those filters.",
+            );
             return;
         }
+        if wants_headers {
+            self.ensure_sid_meta_index();
+        }
+        let meta_index = self.sid_meta_index.clone();
+        let mut paths: Vec<String> = self
+            .hvsc_browser
+            .paths_in(self.random_collections)
+            .into_iter()
+            .filter(|path| {
+                let meta = meta_index.as_ref().and_then(|index| index.get(path));
+                random_path_matches(
+                    path,
+                    meta,
+                    &self.random_composer,
+                    year,
+                    self.random_chip_filter,
+                    psid_only,
+                    rsid_only,
+                    self.random_video,
+                )
+            })
+            .collect();
+        if paths.is_empty() {
+            self.fail_random_list("No HVSC tunes match the selected filters.");
+            return;
+        }
+        paths.shuffle(&mut rand::rng());
+        paths.truncate(count);
 
         let path = playlist::new_playlist_path(&name);
         if path.exists() {
@@ -3099,6 +3460,10 @@ impl SidcraftApp {
     pub fn delete_active_playlist(&mut self) {
         let path = self.playlist_path.clone();
         let name = playlist::playlist_display_name(&path);
+        if playlist::is_protected_playlist_name(&name) {
+            self.set_status("This playlist is built in and cannot be deleted.");
+            return;
+        }
         if let Err(e) = fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
@@ -3135,6 +3500,18 @@ impl SidcraftApp {
         self.rename_playlist_error = None;
         if name.trim().is_empty() {
             let message = "Playlist name cannot be empty".to_string();
+            self.rename_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
+        if playlist::is_protected_playlist_path(&self.playlist_path) {
+            let message = "This playlist is built in and cannot be renamed.".to_string();
+            self.rename_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
+        if playlist::is_protected_playlist_name(name) {
+            let message = "This playlist name is reserved and cannot be used.".to_string();
             self.rename_playlist_error = Some(message.clone());
             self.set_status(message);
             return false;
@@ -3490,6 +3867,90 @@ impl SidcraftApp {
                     .filter(|entry| !entry.is_dir)
                     .and_then(|entry| hvsc_sid_path(&entry.path))
             })
+    }
+
+    /// STIL entry for the tune that is currently loaded, when it comes from HVSC.
+    pub fn active_stil_info(&self) -> Option<&StilEntry> {
+        let path = self.active_sid_hvsc_path()?;
+        self.hvsc_browser.stil.as_ref()?.get(&path)
+    }
+
+    /// Sets the star rating for the loaded tune (0 clears it).
+    pub fn set_active_rating(&mut self, stars: u8) {
+        if self.sid_file.md5.is_empty() {
+            return;
+        }
+        let md5 = self.sid_file.md5.clone();
+        self.library.set_rating(&md5, stars);
+        self.library.save_if_dirty();
+        // Keep the "Rated Tunes" playlist in sync with the new star value, so
+        // a cleared rating drops the tune and a new rating re-adds it.
+        self.sync_rated_playlist();
+    }
+
+    /// Rebuilds the "Rated Tunes" playlist from the current ratings. Tracks
+    /// with 0 stars are left out, stars 1-5 are kept, ordered by most recent
+    /// rating first.
+    pub fn sync_rated_playlist(&mut self) {
+        let path = playlist::new_playlist_path("Rated Tunes");
+        let rated = self.library.rated_entries();
+        let mut list = Playlist::empty();
+        for entry in &rated {
+            let source = if let Some(rel) = playlist::hvsc_relative_path(&entry.path) {
+                self.hvsc_browser.resource_url(&rel)
+            } else {
+                entry.path.clone()
+            };
+            list.add(&source, None);
+        }
+        if let Err(e) = list.save(&path) {
+            self.set_status(format!("Could not save the rated playlist: {e}"));
+        }
+    }
+
+    /// Loads a tune from the play history and starts playback.
+    pub fn play_history_entry(&mut self, index: usize) {
+        let Some(entry) = self.library.history.get(index).cloned() else {
+            return;
+        };
+        let mirror = self.hvsc_browser.base_url.clone();
+        match playlist::fetch_sid_bytes_with_fallback(&entry.path, &mirror) {
+            Ok(bytes) => match SidFile::parse(&bytes) {
+                Ok(sid) => {
+                    self.load_sid_direct(sid, Some(entry.subsong), Some(entry.path));
+                }
+                Err(e) => self.set_status(format!("Could not open history entry: {e}")),
+            },
+            Err(e) => self.set_status(format!("Could not fetch history entry: {e}")),
+        }
+    }
+
+    /// Builds the local HVSC header index the first time a header filter is
+    /// used. Remote mirrors cannot answer these filters without downloading
+    /// every file, so the controls stay disabled there.
+    pub fn ensure_sid_meta_index(&mut self) {
+        if self.sid_meta_index.is_some() {
+            return;
+        }
+        let Some(root) = local_hvsc_root(&self.hvsc_browser.base_url) else {
+            return;
+        };
+        self.set_status("Indexing local HVSC headers…");
+        match SidMetaIndex::load_or_scan(&root) {
+            Ok(index) => {
+                let count = index.len();
+                self.sid_meta_index = Some(Arc::new(index));
+                self.set_status(format!("Indexed headers for {count} SID files"));
+            }
+            Err(e) => {
+                self.random_list_error = Some(format!("Could not index HVSC headers: {e}"));
+            }
+        }
+    }
+
+    /// True when the active mirror is a local folder, so header filters work.
+    pub fn has_local_hvsc(&self) -> bool {
+        local_hvsc_root(&self.hvsc_browser.base_url).is_some()
     }
 
     /// Opens the CSDb release dialog for the active HVSC SID.
@@ -4519,6 +4980,108 @@ impl SidcraftApp {
     }
 }
 
+/// Headless render entry point for `sidcraft render <file>`.
+///
+/// Renders a single tune, or every tune of a playlist, to WAV/FLAC/MP3 without
+/// opening the GUI. Progress and failures are printed to stdout/stderr; the
+/// exit code is `0` on success and `1` on any failure.
+fn run_render_command(args: &config::RenderArgs) -> i32 {
+    let format = args.format();
+    let destination = args.output.clone().or_else(|| {
+        let dir = args.input.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        (!dir.as_os_str().is_empty()).then_some(dir)
+    });
+    let destination = destination.unwrap_or_else(|| PathBuf::from("."));
+    let browser = HvscBrowser::new(&Config::load().active_hvsc_mirror().location);
+
+    let is_playlist = args
+        .input
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("m3u"));
+    let tracks = if is_playlist {
+        let loaded = match playlist::Playlist::load(&args.input) {
+            Ok(loaded) => loaded,
+            Err(e) => {
+                eprintln!("Failed to load playlist: {e}");
+                return 1;
+            }
+        };
+        loaded
+            .entries
+            .iter()
+            .map(|entry| ExportTrack {
+                label: entry.display_name.clone(),
+                sid: None,
+                source: Some(entry.source.clone()),
+                subsong: entry.subsong,
+                output: None,
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let bytes = match fs::read(&args.input) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                eprintln!("Could not read {}: {e}", args.input.display());
+                return 1;
+            }
+        };
+        let Ok(sid) = SidFile::parse(&bytes) else {
+            eprintln!("Could not parse SID file: {}", args.input.display());
+            return 1;
+        };
+        let subsong = args.subsong.unwrap_or(sid.start_song).clamp(1, sid.songs.max(1));
+        let output = destination.join(engine::export::suggested_filename(&sid, subsong, format));
+        vec![ExportTrack {
+            label: sid.name.clone(),
+            sid: Some(sid),
+            source: Some(args.input.to_string_lossy().to_string()),
+            subsong: Some(subsong),
+            output: Some(output),
+        }]
+    };
+
+    let settings = ExportSettings {
+        format,
+        duration_secs: args.duration,
+        ..ExportSettings::default()
+    };
+
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || {
+        run_export_job(tracks, settings, browser, destination, tx, cancel, true);
+    });
+
+    let mut finished = false;
+    let mut report = None;
+    while let Ok(msg) = rx.try_recv() {
+        if let ExportMsg::Finished(result) = msg {
+            finished = true;
+            report = Some(result);
+            break;
+        }
+        if let ExportMsg::Track { .. } = msg {}
+    }
+    if !finished {
+        eprintln!("Render worker stopped unexpectedly");
+        return 1;
+    }
+    let report = report.expect("worker reported Finished");
+    for failure in &report.failures {
+        eprintln!("Failed: {}", failure.name);
+    }
+    if !report.failures.is_empty() || report.cancelled {
+        return 1;
+    }
+    println!(
+        "Rendered {} track{} to {}",
+        report.succeeded,
+        if report.succeeded == 1 { "" } else { "s" },
+        report.destination.display()
+    );
+    0
+}
+
 /// Worker body for a single or bulk export. Playlist sources are fetched and
 /// parsed here so remote playlists do not block the UI thread. When
 /// `per_track_duration` is set (playlist exports) every tune is rendered for its
@@ -4545,6 +5108,7 @@ fn run_export_job(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let track_source = track.source.clone();
 
         let (sid, subsong, output) = if let Some(sid) = track.sid {
             let subsong = track.subsong.unwrap_or(settings.subsong);
@@ -4621,6 +5185,12 @@ fn run_export_job(
 
         settings.subsong = subsong;
         settings.duration_secs = duration_secs;
+        let stil = track_source
+            .as_deref()
+            .and_then(playlist::hvsc_relative_path)
+            .and_then(|path| browser.stil.as_ref()?.get(&path));
+        settings.metadata =
+            engine::export::metadata_for(&sid, track_source.as_deref(), stil);
         engine::export::render_to_file(&sid, &settings, &output, &progress);
 
         if let Some(error) = progress.error_message() {
@@ -4740,7 +5310,41 @@ pub(crate) fn x11_display_available() -> bool {
     UnixStream::connect(format!("/tmp/.X11-unix/X{number}")).is_ok()
 }
 
+/// On Windows GUI-subsystem builds, attach to the parent console so CLI output
+/// (e.g. `sidcraft render ...`) is visible.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        fn SetStdHandle(n_std_handle: u32, handle: *mut std::ffi::c_void) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) != 0 {
+            let out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let err = GetStdHandle(STD_ERROR_HANDLE);
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, err);
+            // Re-open stdio streams so Rust println!/eprintln! use the console.
+            if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$") {
+                use std::os::windows::io::IntoRawHandle;
+                let handle = file.into_raw_handle();
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+                let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 fn main() -> eframe::Result<()> {
+    attach_parent_console();
     // Initialize structured logging for network servers and player core.
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -4759,6 +5363,11 @@ fn main() -> eframe::Result<()> {
             std::process::exit(1);
         }
     };
+
+    // Headless mode: render audio without opening the GUI.
+    if let Some(render_args) = server_config.render.clone() {
+        std::process::exit(run_render_command(&render_args));
+    }
 
     // Must run before the window is created so the task bar button picks up
     // the right identity and icon.

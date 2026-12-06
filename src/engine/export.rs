@@ -63,6 +63,22 @@ pub struct ExportSettings {
     pub ekv_filter: bool,
     /// SID chip model override index (0 = SID1, etc.)
     pub chip_model_override: bool,
+    /// Tags written into FLAC/MP3 output (ignored for WAV).
+    pub metadata: ExportMetadata,
+}
+
+/// Text tags written into compressed exports. FLAC stores them as Vorbis
+/// comments and MP3 as ID3v2. Empty fields are skipped.
+#[derive(Clone, Debug, Default)]
+pub struct ExportMetadata {
+    pub title: String,
+    pub artist: String,
+    /// Album is the HVSC collection path, matching the convention most SID
+    /// collections use.
+    pub album: String,
+    pub year: String,
+    /// STIL comment, when one is known.
+    pub comment: String,
 }
 
 impl Default for ExportSettings {
@@ -78,6 +94,7 @@ impl Default for ExportSettings {
             subsong: 1,
             ekv_filter: false,
             chip_model_override: false,
+            metadata: ExportMetadata::default(),
         }
     }
 }
@@ -353,7 +370,12 @@ fn unix_fallback_ffmpeg_dirs() -> Vec<PathBuf> {
 
 /// Ara WAV'ı verilen codec argümanlarıyla hedef dosyaya çevirir.
 /// Hata olursa ffmpeg'in stderr çıktısını hata mesajına koyar.
-fn ffmpeg_convert(input: &Path, output: &Path, codec_args: &[&str]) -> io::Result<()> {
+fn ffmpeg_convert(
+    input: &Path,
+    output: &Path,
+    codec_args: &[&str],
+    metadata: &ExportMetadata,
+) -> io::Result<()> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -361,7 +383,8 @@ fn ffmpeg_convert(input: &Path, output: &Path, codec_args: &[&str]) -> io::Resul
         )
     })?;
 
-    let out = command_no_window(&ffmpeg)
+    let mut command = command_no_window(&ffmpeg);
+    command
         .args([
             "-y",
             "-nostdin",
@@ -370,10 +393,19 @@ fn ffmpeg_convert(input: &Path, output: &Path, codec_args: &[&str]) -> io::Resul
             "error",
             "-i",
         ])
-        .arg(input)
-        .args(codec_args)
-        .arg(output)
-        .output()?;
+        .arg(input);
+    for (key, value) in [
+        ("title", metadata.title.as_str()),
+        ("artist", metadata.artist.as_str()),
+        ("album", metadata.album.as_str()),
+        ("date", metadata.year.as_str()),
+        ("comment", metadata.comment.as_str()),
+    ] {
+        if !value.trim().is_empty() {
+            command.args(["-metadata", &format!("{key}={value}")]);
+        }
+    }
+    let out = command.args(codec_args).arg(output).output()?;
 
     let stderr = String::from_utf8_lossy(&out.stderr);
     if !out.status.success() {
@@ -441,7 +473,7 @@ fn render_via_ffmpeg(
         return Ok(());
     }
 
-    let result = ffmpeg_convert(&tmp, path, codec_args);
+    let result = ffmpeg_convert(&tmp, path, codec_args, &settings.metadata);
     let _ = std::fs::remove_file(&tmp);
     if result.is_err() {
         // Hatalı/yarım kalmış çıktı dosyasını bırakma.
@@ -539,6 +571,63 @@ fn render_wav_raw(
     writer
         .finalize()
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))
+}
+
+/// Builds the tags for an export from the SID header, its source path and any
+/// STIL entry. Album follows the HVSC folder convention (`MUSICIANS/H/Hubbard_Rob`).
+pub fn metadata_for(
+    sid_file: &SidFile,
+    source: Option<&str>,
+    stil: Option<&crate::engine::hvsc::StilEntry>,
+) -> ExportMetadata {
+    let title = stil
+        .and_then(|entry| entry.title.clone())
+        .unwrap_or_else(|| sid_file.name.clone());
+    let artist = stil
+        .and_then(|entry| entry.artist.clone())
+        .unwrap_or_else(|| sid_file.author.clone());
+    let comment = stil
+        .and_then(|entry| entry.comment.clone())
+        .unwrap_or_default();
+    ExportMetadata {
+        title,
+        artist,
+        album: album_from_source(source),
+        year: extract_year(&sid_file.released),
+        comment,
+    }
+}
+
+/// Derives the HVSC folder for the album tag, dropping the file name and any
+/// `@subsong` suffix. Falls back to the full source when no folder is present.
+fn album_from_source(source: Option<&str>) -> String {
+    let Some(source) = source else {
+        return String::new();
+    };
+    let mut text = source.trim().replace('\\', "/");
+    if let Some(at) = text.rfind('@')
+        && text[at + 1..].parse::<u16>().is_ok()
+    {
+        text.truncate(at);
+    }
+    if let Some(end) = text.find(['?', '#']) {
+        text.truncate(end);
+    }
+    match text.rsplit_once('/') {
+        Some((folder, _file)) if !folder.is_empty() => folder.to_string(),
+        _ => text,
+    }
+}
+
+/// Extracts a four-digit year from a PSID `released` field such as
+/// `1990`, `1990 TBA` or `19xx`.
+fn extract_year(released: &str) -> String {
+    let digits: String = released.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() >= 4 {
+        digits[..4].to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Returns a suggested file name stem for the export, derived from the SID metadata.

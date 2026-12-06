@@ -31,7 +31,7 @@ use crate::theme::{self, AccentColor, ThemeKind, ThemePreference, Tokens};
 use crate::visuals::SPECTROGRAM_COLUMNS;
 use crate::{
     ConfirmAction, ConnectTab, ExportJob, ExportTab, PlaylistDownloadProgress, SidcraftApp,
-    UpdatePhase, View, VizMode, detect_lan_ip, playlist_rows_for_query,
+    StilCommentDialog, UpdatePhase, View, VizMode, detect_lan_ip, playlist_rows_for_query,
 };
 
 mod dialogs;
@@ -80,6 +80,8 @@ impl eframe::App for SidcraftApp {
         self.handle_update_async();
         self.maybe_auto_check_updates();
         self.sync_network_state();
+        let now = self.now_playing();
+        self.media_session.update(&now);
 
         // Pull the emulated voice state once per frame for the meters and scopes.
         // `try_lock` matters while a seek is fast-forwarding in the background:
@@ -109,7 +111,17 @@ impl eframe::App for SidcraftApp {
                 VizMode::Adsr => {
                     p.copy_envelope_states_into(&mut self.envelope_states);
                 }
-                VizMode::Scope | VizMode::Vu => {}
+                VizMode::Registers => {
+                    self.registers_prev.clear();
+                    self.registers_prev.extend_from_slice(&self.registers);
+                    p.copy_registers_into(&mut self.registers);
+                }
+                VizMode::Scope
+                | VizMode::Vu
+                | VizMode::RasterBars
+                | VizMode::Plasma
+                | VizMode::Starfield
+                | VizMode::Checkerboard => {}
             }
         }
         if let Some(err) = player_error {
@@ -232,6 +244,9 @@ impl eframe::App for SidcraftApp {
             if self.random_list_result.is_some() {
                 self.random_list_result_window(ctx);
             }
+            if self.stil_comment.is_some() {
+                self.stil_comment_window(ctx);
+            }
             if self.show_update_dialog {
                 self.update_window(ctx);
             }
@@ -291,6 +306,7 @@ impl eframe::App for SidcraftApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.config.save();
+        self.library.save_if_dirty();
     }
 
     /// Renderer-level transparency. The viewport is created with an alpha
@@ -424,6 +440,11 @@ impl SidcraftApp {
                     VizMode::PianoRoll => self.paint_piano_roll(ui, &t, viz_rect, true),
                     VizMode::Filter => self.paint_filter(ui, &t, viz_rect, true),
                     VizMode::Adsr => self.paint_adsr(ui, &t, viz_rect, true),
+                    VizMode::RasterBars => self.paint_raster_bars(ui, &t, viz_rect, true),
+                    VizMode::Plasma => self.paint_plasma(ui, &t, viz_rect, true),
+                    VizMode::Starfield => self.paint_starfield(ui, &t, viz_rect, true),
+                    VizMode::Checkerboard => self.paint_checkerboard(ui, &t, viz_rect, true),
+                    VizMode::Registers => self.paint_registers(ui, &t, viz_rect, true),
                 }
                 // Mini-only shortcut: double-click the visualiser to cycle to
                 // the next one, without opening the full shell's selector.
@@ -605,7 +626,7 @@ impl SidcraftApp {
                     );
                     ui.add_space(10.0);
 
-                    for view in [View::Player, View::Playlist, View::Hvsc, View::RandomList, View::Export, View::Connect, View::Settings] {
+                    for view in [View::Player, View::Playlist, View::History, View::Hvsc, View::RandomList, View::Export, View::Connect, View::Settings] {
                         if mode_tab(ui, &t, view.label(), self.view == view).clicked() {
                             self.view = view;
                         }
@@ -876,6 +897,9 @@ impl SidcraftApp {
                         if tool_row(ui, &t, "list", "Playlist", &playlist_info, self.view == View::Playlist).clicked() {
                             self.view = View::Playlist;
                         }
+                        if tool_row(ui, &t, "clock", "History", "Recently played tunes and ratings", self.view == View::History).clicked() {
+                            self.view = View::History;
+                        }
                         if tool_row(ui, &t, "globe", "HVSC browser", "Search the High Voltage SID Collection", self.view == View::Hvsc).clicked() {
                             self.view = View::Hvsc;
                         }
@@ -995,6 +1019,9 @@ impl SidcraftApp {
                     if icon_button(ui, &t, "list", 34.0, self.view == View::Playlist, "Playlist").clicked() {
                         self.view = View::Playlist;
                     }
+                    if icon_button(ui, &t, "clock", 34.0, self.view == View::History, "History").clicked() {
+                        self.view = View::History;
+                    }
                     if icon_button(ui, &t, "globe", 34.0, self.view == View::Hvsc, "HVSC browser").clicked() {
                         self.view = View::Hvsc;
                     }
@@ -1107,11 +1134,79 @@ impl SidcraftApp {
                                     );
                                 });
 
+                                // Star rating and play count for the loaded file.
+                                if !self.sid_file.md5.is_empty() {
+                                    let stars = self.library.stars(&self.sid_file.md5);
+                                    let plays = self
+                                        .library
+                                        .rating(&self.sid_file.md5)
+                                        .map_or(0, |rating| rating.plays);
+                                    ui.add_space(8.0);
+                                    ui.horizontal(|ui| {
+                                        if let Some(new) = rating_stars(ui, &t, stars) {
+                                            self.set_active_rating(new);
+                                        }
+                                        ui.label(
+                                            RichText::new(if plays > 0 {
+                                                format!("{plays} play{}", if plays == 1 { "" } else { "s" })
+                                            } else {
+                                                "Not played yet".to_string()
+                                            })
+                                            .font(theme::regular(10.5))
+                                            .color(t.text_faint),
+                                        );
+                                    });
+                                }
+
                                 ui.add_space(16.0);
                                 section_title(ui, &t, "Properties");
                                 property_row_right(ui, &t, "Format", &self.sid_file.magic);
                                 property_row_right(ui, &t, "Songs", &self.total_songs.to_string());
                                 property_row_right(ui, &t, "Subsong", &format!("{} of {}", self.current_song, self.total_songs));
+                                if let Some(player) = self.active_player_name.as_deref() {
+                                    property_row_right(ui, &t, "Player", player);
+                                }
+                                let stil = self.active_stil_info().map(|entry| {
+                                    (
+                                        entry.title.clone(),
+                                        entry.artist.clone(),
+                                        entry.comment.clone(),
+                                    )
+                                });
+                                if let Some((title, artist, comment)) = &stil {
+                                    if let Some(title) = title {
+                                        property_row_right(ui, &t, "STIL title", title);
+                                    }
+                                    if let Some(artist) = artist {
+                                        property_row_right(ui, &t, "STIL artist", artist);
+                                    }
+                                    if let Some(comment) = comment {
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(14.0);
+                                            let link = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("STIL Comment")
+                                                        .font(theme::regular(12.0))
+                                                        .color(t.accent_text)
+                                                        .underline(),
+                                                )
+                                                .sense(Sense::click()),
+                                            );
+                                            if link
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                self.stil_comment = Some(StilCommentDialog {
+                                                    title: title
+                                                        .clone()
+                                                        .unwrap_or_else(|| self.sid_file.name.clone()),
+                                                    comment: comment.clone(),
+                                                });
+                                            }
+                                        });
+                                    }
+                                }
                                 let load = self.sid_file.load_address;
                                 let init = self.sid_file.init_address;
                                 let play = self.sid_file.play_address;
@@ -1230,6 +1325,7 @@ impl SidcraftApp {
                 View::Home => self.home_view(ui),
                 View::Player => self.player_view(ui),
                 View::Playlist => self.playlist_view(ui),
+                View::History => self.history_view(ui),
                 View::Hvsc => self.hvsc_view(ui),
                 View::RandomList => self.random_list_view(ui),
                 View::Export => self.export_view(ui),
@@ -1515,6 +1611,11 @@ impl SidcraftApp {
                                     VizMode::PianoRoll => self.paint_piano_roll(ui, &t, display_rect, false),
                                     VizMode::Filter => self.paint_filter(ui, &t, display_rect, false),
                                     VizMode::Adsr => self.paint_adsr(ui, &t, display_rect, false),
+                                    VizMode::RasterBars => self.paint_raster_bars(ui, &t, display_rect, false),
+                                    VizMode::Plasma => self.paint_plasma(ui, &t, display_rect, false),
+                                    VizMode::Starfield => self.paint_starfield(ui, &t, display_rect, false),
+                                    VizMode::Checkerboard => self.paint_checkerboard(ui, &t, display_rect, false),
+                                    VizMode::Registers => self.paint_registers(ui, &t, display_rect, false),
                                 }
 
                                 ui.add_space(10.0);
@@ -1806,6 +1907,143 @@ impl SidcraftApp {
 
     /// Shared LCD chrome: dark panel, status strip and bottom ticker.
     /// Returns the content rectangle the visualisers draw in.
+    // ── history ─────────────────────────────────────────────────────────────
+
+    fn history_view(&mut self, ui: &mut egui::Ui) {
+        let t = Tokens::get(ui.ctx());
+        let entries = self.library.history.clone();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 28,
+                        right: 28,
+                        top: 24,
+                        bottom: 16,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("History")
+                                    .font(theme::semibold(22.0))
+                                    .color(t.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !entries.is_empty()
+                                    && secondary_button(ui, &t, "Clear history").clicked()
+                                {
+                                    self.library.clear_history();
+                                    self.library.save_if_dirty();
+                                }
+                                if secondary_button(ui, &t, "Save rated playlist").clicked() {
+                                    self.sync_rated_playlist();
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new(
+                                "The last 100 tunes you played, newest first. Click a row to play \
+                                 it again; rate tunes with the stars.",
+                            )
+                            .font(theme::regular(12.0))
+                            .color(t.text_muted),
+                        );
+                        ui.add_space(14.0);
+
+                        if entries.is_empty() {
+                            ui.label(
+                                RichText::new("Nothing has been played yet.")
+                                    .font(theme::regular(12.0))
+                                    .color(t.text_faint),
+                            );
+                            return;
+                        }
+
+                        let mut play_index = None;
+                        let mut remove_index = None;
+                        for (index, entry) in entries.iter().enumerate() {
+                            let stars = self.library.stars(&entry.md5);
+                            let plays = self
+                                .library
+                                .rating(&entry.md5)
+                                .map_or(0, |rating| rating.plays);
+                            let row = egui::Frame::NONE
+                                .fill(t.card)
+                                .stroke(Stroke::new(1.0_f32, t.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(entry.label())
+                                                    .font(theme::semibold(13.0))
+                                                    .color(t.text),
+                                            );
+                                            let detail = format!(
+                                                "{}  ·  subsong {}{}",
+                                                entry.path,
+                                                entry.subsong,
+                                                if plays > 1 {
+                                                    format!("  ·  played {plays}×")
+                                                } else {
+                                                    String::new()
+                                                }
+                                            );
+                                            ui.label(
+                                                RichText::new(detail)
+                                                    .font(theme::regular(10.5))
+                                                    .color(t.text_faint),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if let Some(stars) = rating_stars(ui, &t, stars) {
+                                                self.library.set_rating(&entry.md5, stars);
+                                                self.library.save_if_dirty();
+                                            }
+                                            if icon_button(
+                                                ui,
+                                                &t,
+                                                "trash",
+                                                26.0,
+                                                false,
+                                                "Remove from history",
+                                            )
+                                            .clicked()
+                                            {
+                                                remove_index = Some(index);
+                                            }
+                                        });
+                                    });
+                                })
+                                .response;
+                            let row = row.interact(Sense::click());
+                            if row.clicked() {
+                                play_index = Some(index);
+                            }
+                            if row.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.add_space(6.0);
+                        }
+
+                        if let Some(index) = remove_index
+                            && let Some(entry) = entries.get(index)
+                        {
+                            self.library.remove_history(&entry.md5, entry.subsong);
+                            self.library.save_if_dirty();
+                        }
+                        if let Some(index) = play_index {
+                            self.play_history_entry(index);
+                            self.view = View::Player;
+                        }
+                    });
+            });
+    }
+
     fn playlist_view(&mut self, ui: &mut egui::Ui) {
         let t = Tokens::get(ui.ctx());
         // A drag whose release happened while another view was open must not
@@ -1901,12 +2139,17 @@ impl SidcraftApp {
                     {
                         self.open_file_dialog();
                     }
-                    if icon_button(ui, &t, "pencil", 34.0, false, "Rename playlist").clicked() {
+                    let protected = crate::engine::playlist::is_protected_playlist_path(&self.playlist_path);
+                    let rename_tip = if protected { "Built-in playlist cannot be renamed" } else { "Rename playlist" };
+                    if icon_button(ui, &t, "pencil", 34.0, false, rename_tip).clicked() && !protected {
                         self.rename_playlist_name = playlist_display_name(&self.playlist_path);
                         self.rename_playlist_error = None;
                         self.show_rename_playlist = true;
+                    } else if protected {
+                        // no-op: protected
                     }
-                    if icon_button(ui, &t, "trash", 34.0, false, "Delete playlist").clicked() {
+                    let delete_tip = if protected { "Built-in playlist cannot be deleted" } else { "Delete playlist" };
+                    if icon_button(ui, &t, "trash", 34.0, false, delete_tip).clicked() && !protected {
                         self.confirm_action = Some(ConfirmAction::DeletePlaylist);
                     }
                     if icon_button(ui, &t, "save", 34.0, false, "Save playlist as…").clicked() {
@@ -2503,6 +2746,111 @@ impl SidcraftApp {
                                     self.random_list_error = None;
                                 }
                             });
+
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Header filters (local HVSC folder)")
+                                    .font(theme::medium(12.0))
+                                    .color(t.text),
+                            );
+                            let local = self.has_local_hvsc();
+                            ui.add_enabled_ui(local, |ui| {
+                                ui.horizontal(|ui| {
+                                    let composer_text = if self.random_composer.is_empty() {
+                                        "Any composer".to_string()
+                                    } else {
+                                        self.random_composer.clone()
+                                    };
+                                    egui::ComboBox::from_id_salt("random-composer")
+                                        .width(120.0)
+                                        .selected_text(composer_text)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.random_composer,
+                                                String::new(),
+                                                "Any composer",
+                                            );
+                                            for letter in 'A'..='Z' {
+                                                let value = letter.to_string();
+                                                ui.selectable_value(
+                                                    &mut self.random_composer,
+                                                    value.clone(),
+                                                    value,
+                                                );
+                                            }
+                                        });
+                                    ui.label(
+                                        RichText::new("Year")
+                                            .font(theme::medium(12.0))
+                                            .color(t.text),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.random_year)
+                                            .hint_text("e.g. 1985-1995")
+                                            .desired_width(110.0),
+                                    );
+                                    let chip_text = match self.random_chip_filter {
+                                        2 => "2SID",
+                                        3 => "3SID",
+                                        _ => "Any chips",
+                                    };
+                                    egui::ComboBox::from_id_salt("random-chips")
+                                        .width(100.0)
+                                        .selected_text(chip_text)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.random_chip_filter,
+                                                0,
+                                                "Any chips",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.random_chip_filter,
+                                                2,
+                                                "2SID",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.random_chip_filter,
+                                                3,
+                                                "3SID",
+                                            );
+                                        });
+                                });
+                                ui.horizontal(|ui| {
+                                    let mut any_format =
+                                        !self.random_format_psid && !self.random_format_rsid;
+                                    if ui.checkbox(&mut any_format, "Any format").changed()
+                                        && any_format
+                                    {
+                                        self.random_format_psid = false;
+                                        self.random_format_rsid = false;
+                                    }
+                                    ui.checkbox(&mut self.random_format_psid, "PSID");
+                                    ui.checkbox(&mut self.random_format_rsid, "RSID");
+                                    let video_text = match self.random_video {
+                                        1 => "PAL",
+                                        2 => "NTSC",
+                                        _ => "Any video",
+                                    };
+                                    egui::ComboBox::from_id_salt("random-video")
+                                        .width(100.0)
+                                        .selected_text(video_text)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(&mut self.random_video, 0, "Any video");
+                                            ui.selectable_value(&mut self.random_video, 1, "PAL");
+                                            ui.selectable_value(&mut self.random_video, 2, "NTSC");
+                                        });
+                                });
+                            });
+                            if !local {
+                                ui.label(
+                                    RichText::new(
+                                        "Header filters are disabled for remote mirrors. Add a local \
+                                         HVSC folder in Settings to use them.",
+                                    )
+                                    .font(theme::regular(11.0))
+                                    .color(t.text_faint),
+                                );
+                            }
 
                             ui.add_space(8.0);
                             let available =
@@ -3655,6 +4003,125 @@ impl SidcraftApp {
                             }
                         });
 
+                        settings_card(ui, &t, "Playback", |ui| {
+                            ui.label(
+                                RichText::new("Video standard")
+                                    .font(theme::medium(12.5))
+                                    .color(t.text),
+                            );
+                            let current = match self.config.video_standard.as_str() {
+                                "pal" => 1,
+                                "ntsc" => 2,
+                                _ => 0,
+                            };
+                            if let Some(choice) =
+                                segmented(ui, &t, current, &["Auto", "PAL", "NTSC"])
+                            {
+                                self.config.video_standard = ["auto", "pal", "ntsc"][choice].to_string();
+                                self.config.save();
+                                self.apply_audio_preferences();
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Auto follows the SID header. The override is applied when a \
+                                     tune is loaded, so a running tune keeps its current clock.",
+                                )
+                                .font(theme::regular(11.5))
+                                .color(t.text_faint),
+                            );
+
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new("Stereo panning")
+                                    .font(theme::medium(12.5))
+                                    .color(t.text),
+                            );
+                            let pan_current = match self.config.pan_mode.as_str() {
+                                "mono" => 1,
+                                "preset" => 2,
+                                "custom" => 3,
+                                _ => 0,
+                            };
+                            if let Some(choice) = segmented(
+                                ui,
+                                &t,
+                                pan_current,
+                                &["Auto (PSID)", "Mono", "Preset", "Custom"],
+                            ) {
+                                self.config.pan_mode = match choice {
+                                    1 => "mono",
+                                    2 => "preset",
+                                    3 => "custom",
+                                    _ => "auto",
+                                }
+                                .to_string();
+                                if choice == 3 {
+                                    let count = self.chip_models.len().max(1);
+                                    self.config.sid_pans.resize(count, 0.5);
+                                }
+                                self.config.save();
+                                self.apply_audio_preferences();
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Auto uses the PSID v5 panning hint when present and mono \
+                                     otherwise. The preset places SID1 left, SID2 right and \
+                                     SID3 centre.",
+                                )
+                                .font(theme::regular(11.5))
+                                .color(t.text_faint),
+                            );
+                            if self.config.pan_mode == "custom" {
+                                let count = self.chip_models.len().max(1);
+                                self.config.sid_pans.resize(count, 0.5);
+                                ui.add_space(8.0);
+                                for index in 0..count {
+                                    let mut value = self.config.sid_pans[index];
+                                    let label = if value < 0.33 {
+                                        "Left"
+                                    } else if value > 0.67 {
+                                        "Right"
+                                    } else {
+                                        "Centre"
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("SID {}", index + 1))
+                                                .font(theme::regular(12.0))
+                                                .color(t.text_muted),
+                                        );
+                                        let mut changed = false;
+                                        egui::ComboBox::from_id_salt(("pan", index))
+                                            .width(110.0)
+                                            .selected_text(label)
+                                            .show_ui(ui, |ui| {
+                                                for (text, pan) in [
+                                                    ("Left", 0.0_f32),
+                                                    ("Centre", 0.5),
+                                                    ("Right", 1.0),
+                                                ] {
+                                                    if ui
+                                                        .selectable_value(
+                                                            &mut value,
+                                                            pan,
+                                                            text,
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        changed = true;
+                                                    }
+                                                }
+                                            });
+                                        if changed {
+                                            self.config.sid_pans[index] = value;
+                                            self.config.save();
+                                            self.apply_audio_preferences();
+                                        }
+                                    });
+                                }
+                            }
+                        });
+
                         settings_card(ui, &t, "Mini player", |ui| {
                             ui.label(
                                 RichText::new("Opacity")
@@ -3703,6 +4170,26 @@ impl SidcraftApp {
                                 RichText::new(
                                     "Shows the Favourite Top 100 SIDs playlist in the playlist \
                                      library. Turning it off removes its M3U file.",
+                                )
+                                .font(theme::regular(11.5))
+                                .color(t.text_faint),
+                            );
+                            ui.add_space(10.0);
+                            let mut resume = self.config.resume_last_track;
+                            if ui
+                                .checkbox(&mut resume, "Resume the active playlist on startup")
+                                .changed()
+                            {
+                                self.config.resume_last_track = resume;
+                                if !resume {
+                                    self.config.last_playlist_index = None;
+                                }
+                                self.config.save();
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Reopens the last-played playlist on its last track. The \
+                                     playback position inside the tune is not restored.",
                                 )
                                 .font(theme::regular(11.5))
                                 .color(t.text_faint),
@@ -4170,6 +4657,36 @@ impl SidcraftApp {
 }
 
 // ── reusable widgets ────────────────────────────────────────────────────────
+
+/// Five clickable stars. Returns the new rating when the user clicks one
+/// (clicking the current rating clears it). `0` means unrated.
+fn rating_stars(ui: &mut egui::Ui, t: &Tokens, stars: u8) -> Option<u8> {
+    let stars = stars.min(5);
+    let mut chosen = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        for value in 1..=5u8 {
+            let filled = value <= stars;
+            let label = if filled { "★" } else { "☆" };
+            let color = if filled { t.accent_text } else { t.text_faint };
+            let response = ui
+                .add(
+                    egui::Label::new(RichText::new(label).font(theme::regular(15.0)).color(color))
+                        .sense(Sense::click()),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(if value == stars {
+                    "Clear rating"
+                } else {
+                    "Set rating"
+                });
+            if response.clicked() {
+                chosen = Some(if value == stars { 0 } else { value });
+            }
+        }
+    });
+    chosen
+}
 
 /// Generates or returns a cached crisp `egui::TextureHandle` for a QR code.
 fn qr_texture_for_url(

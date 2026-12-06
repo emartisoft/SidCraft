@@ -221,6 +221,20 @@ impl SidFile {
         }
     }
 
+    /// Returns the PSID v5 panning hint for each chip, if the file provides one.
+    ///
+    /// Bits 6-7 select the layout and bits 8-9 the mode. The spec treats the
+    /// result as a hint: players may ignore it and use their own stereo setup.
+    /// Files before v5 have no panning information.
+    pub fn panning_assignment(&self) -> Option<Vec<PanPosition>> {
+        if self.version < 5 {
+            return None;
+        }
+        let layout = ((self.flags >> 6) & 0x03) as u8;
+        let mode = ((self.flags >> 8) & 0x03) as u8;
+        Some(panning_for(self.sid_count(), layout, mode))
+    }
+
     /// Returns the register base addresses for each SID, ordered by chip index.
     pub fn sid_addresses(&self) -> Vec<u16> {
         let mut addrs = vec![PRIMARY_SID_ADDRESS];
@@ -281,6 +295,200 @@ impl SidFile {
             third_sid_address: None,
         }
     }
+}
+
+/// Stereo position requested by a PSID v5 panning hint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanPosition {
+    Left,
+    Center,
+    Right,
+}
+
+impl PanPosition {
+    /// Equal-power stereo gains `(left, right)`.
+    pub const fn gains(self) -> (f32, f32) {
+        const HALF_SQRT_2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        match self {
+            Self::Left => (1.0, 0.0),
+            Self::Center => (HALF_SQRT_2, HALF_SQRT_2),
+            Self::Right => (0.0, 1.0),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "L",
+            Self::Center => "C",
+            Self::Right => "R",
+        }
+    }
+}
+
+/// Computes the PSID v5 panning assignment for `count` chips.
+///
+/// `layout` is flag bits 6-7 and `mode` is bits 8-9. The tables follow the
+/// official `SID_file_format.txt` description, including the Group and Spread
+/// modes that matter for 1-15 chips.
+pub fn panning_for(count: usize, layout: u8, mode: u8) -> Vec<PanPosition> {
+    use PanPosition::{Center, Left, Right};
+
+    let count = count.max(1);
+    if count == 1 {
+        return vec![Center];
+    }
+
+    let mut positions: Vec<PanPosition> = match layout & 0x03 {
+        // Standard: alternate L/R starting with L.
+        0 => (0..count)
+            .map(|i| if i % 2 == 0 { Left } else { Right })
+            .collect(),
+        // L/C/R: repeat L, C, R.
+        1 => (0..count)
+            .map(|i| match i % 3 {
+                0 => Left,
+                1 => Center,
+                _ => Right,
+            })
+            .collect(),
+        // Center First: C-count chips in the centre, then alternate L/R.
+        2 => {
+            let centre = count - (count / 3) * 2;
+            (0..count)
+                .map(|i| {
+                    if i < centre {
+                        Center
+                    } else if (i - centre) % 2 == 0 {
+                        Left
+                    } else {
+                        Right
+                    }
+                })
+                .collect()
+        }
+        // Fully Centered.
+        _ => vec![Center; count],
+    };
+
+    match mode & 0x03 {
+        // Direct: layout as-is.
+        0 => {}
+        // Reverse: mirror L/R; Center First also moves the centre to the end.
+        1 => {
+            for position in &mut positions {
+                *position = match *position {
+                    Left => Right,
+                    Right => Left,
+                    Center => Center,
+                };
+            }
+            if layout & 0x03 == 2 {
+                let centres = positions.iter().filter(|p| **p == Center).count();
+                positions.retain(|p| *p != Center);
+                positions.extend(std::iter::repeat_n(Center, centres));
+            }
+        }
+        // Group: consecutive chips share a position.
+        2 => {
+            positions = match layout & 0x03 {
+                0 => {
+                    if count == 2 {
+                        vec![Left, Right]
+                    } else {
+                        (0..count)
+                            .map(|i| if (i / 2) % 2 == 0 { Left } else { Right })
+                            .collect()
+                    }
+                }
+                1 => {
+                    if count == 2 {
+                        vec![Left, Right]
+                    } else {
+                        let mut grouped = Vec::with_capacity(count);
+                        let mut remaining = count;
+                        while remaining > 0 {
+                            let group = if remaining > 9 { 6 } else { remaining };
+                            let left = (group + 1) / 3;
+                            let right = (group + 1) / 3;
+                            let centre = group - left - right;
+                            grouped.extend(std::iter::repeat_n(Left, left));
+                            grouped.extend(std::iter::repeat_n(Center, centre));
+                            grouped.extend(std::iter::repeat_n(Right, right));
+                            remaining -= group;
+                        }
+                        grouped
+                    }
+                }
+                2 => {
+                    let left = count / 3;
+                    let right = count / 3;
+                    let centre = count - left - right;
+                    let mut grouped = vec![Center; centre];
+                    match left {
+                        0 => {}
+                        1 => {
+                            grouped.push(Left);
+                            grouped.push(Right);
+                        }
+                        even if even % 2 == 0 => {
+                            for pair in 0..(even / 2) {
+                                let position = if pair % 2 == 0 { Left } else { Right };
+                                grouped.extend(std::iter::repeat_n(position, 2));
+                            }
+                        }
+                        odd => {
+                            grouped.extend(std::iter::repeat_n(Left, 3));
+                            grouped.extend(std::iter::repeat_n(Right, 3));
+                            for pair in 0..((odd - 3) / 2) {
+                                let position = if pair % 2 == 0 { Left } else { Right };
+                                grouped.extend(std::iter::repeat_n(position, 2));
+                            }
+                        }
+                    }
+                    grouped
+                }
+                _ => vec![Center; count],
+            };
+        }
+        // Spread: evenly distribute across the layout's positions.
+        _ => {
+            positions = match layout & 0x03 {
+                0 => {
+                    let left = (count + 1) / 2;
+                    let right = count - left;
+                    let mut spread = vec![Left; left];
+                    spread.extend(std::iter::repeat_n(Right, right));
+                    spread
+                }
+                1 => {
+                    let left = count / 3;
+                    let right = count / 3;
+                    let centre = count - left - right;
+                    let mut spread = vec![Left; left];
+                    spread.extend(std::iter::repeat_n(Center, centre));
+                    spread.extend(std::iter::repeat_n(Right, right));
+                    spread
+                }
+                2 => {
+                    // Centre First: centre chips first, then alternating L/R.
+                    let centre = count - (count / 3) * 2;
+                    let mut spread = vec![Center; centre];
+                    let mut rest = count - centre;
+                    let mut index = 0;
+                    while rest > 0 {
+                        let position = if index % 2 == 0 { Left } else { Right };
+                        spread.push(position);
+                        rest -= 1;
+                        index += 1;
+                    }
+                    spread
+                }
+                _ => vec![Center; count],
+            };
+        }
+    }
+
+    positions
 }
 
 fn read_u16_be(bytes: &[u8]) -> u16 {
@@ -370,3 +578,33 @@ fn read_string(bytes: &[u8]) -> String {
         .collect()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::PanPosition::{Center as C, Left as L, Right as R};
+    use super::panning_for;
+
+    #[test]
+    fn direct_layouts_match_spec() {
+        assert_eq!(panning_for(3, 0, 0), vec![L, R, L]);
+        assert_eq!(panning_for(3, 1, 0), vec![L, C, R]);
+        assert_eq!(panning_for(3, 2, 0), vec![C, L, R]);
+        assert_eq!(panning_for(3, 3, 0), vec![C, C, C]);
+    }
+
+    #[test]
+    fn reverse_moves_center_first_centres_to_the_end() {
+        assert_eq!(panning_for(3, 2, 1), vec![R, L, C]);
+        assert_eq!(panning_for(2, 0, 1), vec![R, L]);
+    }
+
+    #[test]
+    fn group_and_spread_match_small_configs() {
+        assert_eq!(panning_for(3, 0, 2), vec![L, L, R]);
+        assert_eq!(panning_for(3, 1, 2), vec![L, C, R]);
+        assert_eq!(panning_for(3, 2, 2), vec![C, L, R]);
+        assert_eq!(panning_for(3, 0, 3), vec![L, L, R]);
+        assert_eq!(panning_for(2, 1, 3), vec![C, C]);
+        assert_eq!(panning_for(3, 2, 3), vec![C, L, R]);
+    }
+}

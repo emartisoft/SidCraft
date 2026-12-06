@@ -11,6 +11,7 @@ use crate::engine::dj::{
     DEFAULT_LANGUAGE, DEFAULT_MUSIC_VOLUME_DURING_TALK, DEFAULT_SPEED, DEFAULT_VOICE,
 };
 use crate::engine::hvsc::{DEFAULT_HVSC_QUERY_URL, DEFAULT_HVSC_URL, normalize_mirror_location};
+use crate::engine::sid_file::PanPosition;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -54,6 +55,14 @@ const fn default_dj_music_volume() -> f32 {
 
 fn default_dj_language() -> String {
     DEFAULT_LANGUAGE.to_string()
+}
+
+fn default_video_standard() -> String {
+    "auto".to_string()
+}
+
+fn default_pan_mode() -> String {
+    "auto".to_string()
 }
 
 /// A user-managed HVSC mirror: an HTTP directory root, a `?dir=` lister or a
@@ -181,6 +190,24 @@ pub struct Config {
     /// Language code passed to Kokoro's `with_language` (for example `en-us`).
     #[serde(default = "default_dj_language")]
     pub dj_language: String,
+    /// Video standard override: `auto`, `pal` or `ntsc`.
+    #[serde(default = "default_video_standard")]
+    pub video_standard: String,
+    /// Stereo panning mode: `auto`, `mono`, `preset` or `custom`.
+    #[serde(default = "default_pan_mode")]
+    pub pan_mode: String,
+    /// Per-SID pan positions (0.0 = left, 0.5 = centre, 1.0 = right).
+    #[serde(default)]
+    pub sid_pans: Vec<f32>,
+    /// Resume the active playlist from the last-played track on startup.
+    #[serde(default = "default_true")]
+    pub resume_last_track: bool,
+    /// Index of the last-played track inside the active playlist.
+    #[serde(default)]
+    pub last_playlist_index: Option<usize>,
+    /// Last played subsong (1-indexed).
+    #[serde(default)]
+    pub last_subsong: Option<u16>,
 }
 
 impl Default for Config {
@@ -215,6 +242,12 @@ impl Default for Config {
             dj_speed: default_dj_speed(),
             dj_music_volume: default_dj_music_volume(),
             dj_language: default_dj_language(),
+            video_standard: default_video_standard(),
+            pan_mode: default_pan_mode(),
+            sid_pans: Vec::new(),
+            resume_last_track: true,
+            last_playlist_index: None,
+            last_subsong: None,
         }
     }
 }
@@ -267,6 +300,53 @@ impl Config {
         if let Ok(content) = toml::to_string_pretty(self) {
             let _ = fs::write(&path, content);
         }
+    }
+
+    /// Parsed PAL/NTSC override. `None` means "follow the SID header".
+    pub fn video_standard_override(&self) -> Option<bool> {
+        match self.video_standard.as_str() {
+            "pal" => Some(true),
+            "ntsc" => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Parsed stereo pan assignment. `None` means "use the PSID v5 hint".
+    pub fn pan_positions(&self, sid_count: usize) -> Option<Vec<PanPosition>> {
+        let count = sid_count.max(1);
+        match self.pan_mode.as_str() {
+            "auto" => None,
+            "mono" => Some(vec![PanPosition::Center; count]),
+            "preset" => Some(default_stereo_preset(count)),
+            "custom" => {
+                let mut positions = Vec::with_capacity(count);
+                for index in 0..count {
+                    let position = self.sid_pans.get(index).copied().unwrap_or(0.5);
+                    positions.push(if position < 0.33 {
+                        PanPosition::Left
+                    } else if position > 0.67 {
+                        PanPosition::Right
+                    } else {
+                        PanPosition::Center
+                    });
+                }
+                Some(positions)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// "SID1 left, SID2 right, SID3 centre" preset.
+pub fn default_stereo_preset(sid_count: usize) -> Vec<PanPosition> {
+    match sid_count {
+        1 => vec![PanPosition::Center],
+        2 => vec![PanPosition::Left, PanPosition::Right],
+        _ => vec![
+            PanPosition::Left,
+            PanPosition::Right,
+            PanPosition::Center,
+        ],
     }
 }
 

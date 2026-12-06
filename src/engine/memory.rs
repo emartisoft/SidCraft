@@ -193,6 +193,8 @@ pub struct SidChip {
     /// chip receives a masked copy; unmuting writes the intended value back so
     /// a held note starts sounding again.
     voice_control: [u8; 3],
+    /// Shadow copy of the 32 register bytes as last written by the tune.
+    registers: [u8; SID_REGISTER_COUNT as usize],
 }
 
 impl SidChip {
@@ -202,6 +204,7 @@ impl SidChip {
             base_address,
             voice_mute: [false; 3],
             voice_control: [0; 3],
+            registers: [0; SID_REGISTER_COUNT as usize],
         }
     }
 
@@ -233,10 +236,21 @@ impl SidChip {
     /// value cannot be restored by a later unmute.
     pub const fn forget_voice_controls(&mut self) {
         self.voice_control = [0; 3];
+        self.registers = [0; SID_REGISTER_COUNT as usize];
+    }
+
+    /// Returns the last value written to each readable SID register ($00-$18).
+    pub fn registers(&self) -> [u8; 25] {
+        let mut out = [0u8; 25];
+        out.copy_from_slice(&self.registers[..25]);
+        out
     }
 
     /// Register write that masks the control register of a muted voice.
     fn write(&mut self, reg: u8, val: u8) {
+        if let Some(slot) = self.registers.get_mut(reg as usize) {
+            *slot = val;
+        }
         if reg % 7 == 4 {
             let voice = (reg / 7) as usize;
             if voice < 3 {
@@ -371,6 +385,12 @@ impl C64Memory {
     /// Configures the video standard for VIC-II (PAL vs NTSC).
     pub fn set_pal(&mut self, is_pal: bool) {
         self.vic.set_pal(is_pal);
+    }
+
+    /// True when the VIC is configured for PAL timing.
+    #[allow(dead_code)] // public API; the player reads it through its own cache
+    pub const fn vic_is_pal(&self) -> bool {
+        self.vic.is_pal()
     }
 
     /// PSID-CIA poll: did Timer A underflow since last call? Clears the flag.

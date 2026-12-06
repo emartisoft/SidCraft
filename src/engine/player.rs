@@ -6,7 +6,7 @@
 // See licenses/MIT-crabsid.txt for the original license text.
 
 use crate::engine::memory::C64Memory;
-use crate::engine::sid_file::SidFile;
+use crate::engine::sid_file::{PanPosition, SidFile};
 use mos6502::cpu::CPU;
 use mos6502::instruction::Nmos6502;
 use mos6502::memory::{
@@ -219,6 +219,26 @@ pub struct Player {
     free_running: bool,
     /// Previous NMI line state for edge-triggered NMI detection.
     last_nmi_state: bool,
+    /// Optional PAL (true) / NTSC (false) override from the settings.
+    video_standard_override: Option<bool>,
+    /// True when the pan assignment should come from the PSID v5 hint.
+    pan_auto: bool,
+    /// Per-chip stereo positions (explicit user selection).
+    pan_positions: Vec<PanPosition>,
+    /// Panning hint read from the last loaded PSID v5 file.
+    sid_pan_hint: Option<Vec<PanPosition>>,
+}
+
+/// Optional construction parameters for [`Player::new_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct PlayerOptions {
+    /// `Some(true)` forces PAL, `Some(false)` forces NTSC, `None` follows the
+    /// file header (the existing behaviour).
+    pub video_standard: Option<bool>,
+    /// Explicit per-chip pan positions. `None` means centred mono.
+    pub pan_positions: Option<Vec<PanPosition>>,
+    /// Use the PSID v5 panning hint when present.
+    pub pan_from_file: bool,
 }
 
 /// Errors that can occur while initializing or running SID routines.
@@ -264,8 +284,39 @@ impl Player {
         chip_override: Option<ChipModel>,
         sampling_method: SamplingMethod,
     ) -> PlayerResult<Self> {
-        let (clock_hz, cycles_per_frame) = timing_from_file(sid_file);
+        Self::new_with_options(
+            sid_file,
+            song,
+            sample_rate,
+            chip_override,
+            sampling_method,
+            PlayerOptions::default(),
+        )
+    }
+
+    /// Creates a player with explicit video-standard and panning options.
+    pub fn new_with_options(
+        sid_file: &SidFile,
+        song: u16,
+        sample_rate: u32,
+        chip_override: Option<ChipModel>,
+        sampling_method: SamplingMethod,
+        options: PlayerOptions,
+    ) -> PlayerResult<Self> {
+        let (clock_hz, cycles_per_frame) = timing_from_file(sid_file, options.video_standard);
         let chip_models = sid_file.preferred_chip_models(chip_override);
+        let sid_count = chip_models.len();
+        let sid_pan_hint = sid_file.panning_assignment();
+        let pan_auto = options.pan_from_file;
+        let pan_positions = if pan_auto {
+            sid_pan_hint
+                .clone()
+                .unwrap_or_else(|| vec![PanPosition::Center; sid_count])
+        } else {
+            options
+                .pan_positions
+                .unwrap_or_else(|| vec![PanPosition::Center; sid_count])
+        };
 
         let mut cpu = bootstrap_cpu(
             sid_file,
@@ -332,7 +383,12 @@ impl Player {
             ekv_filter: false,
             free_running: !init_returned,
             last_nmi_state: false,
+            video_standard_override: options.video_standard,
+            pan_auto,
+            pan_positions,
+            sid_pan_hint,
         };
+        player.ensure_pan_len();
         player.apply_drive_mode(song);
         Ok(player)
     }
@@ -369,6 +425,61 @@ impl Player {
             *sample = mix_sample(sum, sid_count);
 
             self.analysis_buffer[self.analysis_write_pos] = *sample;
+            self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
+
+            self.note_sample_counter += 1;
+            if self.note_sample_counter >= self.note_sample_divisor {
+                self.note_sample_counter = 0;
+                self.capture_notes();
+            }
+
+            self.capture_envelope_history();
+        }
+    }
+
+    /// Fills a stereo buffer pair with per-SID panning applied.
+    ///
+    /// The emulation is advanced exactly as in [`Self::fill_buffer`]; only the
+    /// chip outputs are distributed into the left/right channels. The analysis
+    /// ring buffer keeps a mono sum so the visualisers behave identically.
+    pub fn fill_buffer_stereo(&mut self, left: &mut [f32], right: &mut [f32]) {
+        let frames = left.len().min(right.len());
+        if self.paused || self.playback_error.is_some() {
+            left[..frames].fill(0.0);
+            right[..frames].fill(0.0);
+            return;
+        }
+
+        let sid_count = self.cpu.memory.sids.len().max(1);
+
+        for frame in 0..frames {
+            self.cycle_accumulator += self.cycles_per_sample;
+            while self.cycle_accumulator >= 1.0 {
+                if !self.advance_one_step() {
+                    left[..frames].fill(0.0);
+                    right[..frames].fill(0.0);
+                    return;
+                }
+            }
+
+            let mut left_sample = 0.0f32;
+            let mut right_sample = 0.0f32;
+            for (index, sid_chip) in self.cpu.memory.sids.iter().enumerate() {
+                let (gain_l, gain_r) = self
+                    .pan_positions
+                    .get(index)
+                    .copied()
+                    .unwrap_or(PanPosition::Center)
+                    .gains();
+                let output = f32::from(sid_chip.sid.output()) / 32768.0 / sid_count as f32;
+                left_sample += output * gain_l;
+                right_sample += output * gain_r;
+            }
+            left[frame] = left_sample.clamp(-0.999_5, 0.999_5);
+            right[frame] = right_sample.clamp(-0.999_5, 0.999_5);
+
+            let mono = (left[frame] + right[frame]) * 0.5;
+            self.analysis_buffer[self.analysis_write_pos] = mono;
             self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
 
             self.note_sample_counter += 1;
@@ -950,7 +1061,8 @@ impl Player {
 
     /// Loads a completely new SID file, replacing the current tune.
     pub fn load_sid_file(&mut self, sid_file: &SidFile, song: u16) -> PlayerResult<()> {
-        (self.clock_hz, self.cycles_per_frame) = timing_from_file(sid_file);
+        (self.clock_hz, self.cycles_per_frame) =
+            timing_from_file(sid_file, self.video_standard_override);
         self.cycles_per_sample = f64::from(self.clock_hz) / f64::from(self.sample_rate);
 
         self.play_address = sid_file.play_address;
@@ -965,7 +1077,18 @@ impl Player {
         self.chip_models = sid_file.preferred_chip_models(None);
         let sid_configs = build_sid_configs(sid_file, &self.chip_models);
         self.cpu.memory.configure_sids(&sid_configs);
-        self.cpu.memory.set_pal(sid_file.is_pal());
+        let is_pal = self
+            .video_standard_override
+            .unwrap_or_else(|| sid_file.is_pal());
+        self.cpu.memory.set_pal(is_pal);
+        self.sid_pan_hint = sid_file.panning_assignment();
+        if self.pan_auto {
+            self.pan_positions = self
+                .sid_pan_hint
+                .clone()
+                .unwrap_or_else(|| vec![PanPosition::Center; self.chip_models.len()]);
+        }
+        self.ensure_pan_len();
 
         for sid_chip in &mut self.cpu.memory.sids {
             sid_chip
@@ -1123,6 +1246,65 @@ impl Player {
         Some(new_model)
     }
 
+    /// Returns the effective video standard: `true` for PAL, `false` for NTSC.
+    #[allow(dead_code)] // public API for the PAL/NTSC override UI
+    pub fn is_pal(&self) -> bool {
+        self.cpu.memory.vic_is_pal()
+    }
+
+    /// Stores a PAL/NTSC override for the next load (and later reloads).
+    pub fn set_video_standard(&mut self, pal: Option<bool>) {
+        self.video_standard_override = pal;
+    }
+
+    #[allow(dead_code)] // public API; the app reads it through `PlayerOptions`
+    pub fn video_standard_override(&self) -> Option<bool> {
+        self.video_standard_override
+    }
+
+    /// Replaces the explicit per-chip pan positions.
+    pub fn set_pan_positions(&mut self, positions: Vec<PanPosition>) {
+        self.pan_auto = false;
+        self.pan_positions = positions;
+        self.ensure_pan_len();
+    }
+
+    /// Selects whether the PSID v5 panning hint is used.
+    pub fn set_pan_auto(&mut self, auto: bool) {
+        self.pan_auto = auto;
+        if auto {
+            let count = self.chip_models.len();
+            self.pan_positions = self
+                .sid_pan_hint
+                .clone()
+                .unwrap_or_else(|| vec![PanPosition::Center; count]);
+            self.ensure_pan_len();
+        }
+    }
+
+    #[allow(dead_code)] // public API for the stereo-panning UI
+    pub fn pan_auto(&self) -> bool {
+        self.pan_auto
+    }
+
+    #[allow(dead_code)] // public API for the stereo-panning UI
+    pub fn pan_positions(&self) -> &[PanPosition] {
+        &self.pan_positions
+    }
+
+    fn ensure_pan_len(&mut self) {
+        let count = self.chip_models.len().max(1);
+        self.pan_positions
+            .resize(count, PanPosition::Center);
+        self.pan_positions.truncate(count);
+    }
+
+    /// Copies the 25 register bytes of every SID chip into `out`.
+    pub fn copy_registers_into(&self, out: &mut Vec<[u8; 25]>) {
+        out.clear();
+        out.extend(self.cpu.memory.sids.iter().map(|chip| chip.registers()));
+    }
+
     /// Sets the EKV transistor-model filter preference for all SIDs.
     ///
     /// The preference is stored on the player and re-applied each time a new
@@ -1172,8 +1354,9 @@ fn cia_timing_for_song(speed_flags: u32, song: u16) -> bool {
     (speed_flags >> (song - 1)) & 1 != 0
 }
 
-fn timing_from_file(sid_file: &SidFile) -> (u32, u32) {
-    if sid_file.is_pal() {
+fn timing_from_file(sid_file: &SidFile, video_standard: Option<bool>) -> (u32, u32) {
+    let is_pal = video_standard.unwrap_or_else(|| sid_file.is_pal());
+    if is_pal {
         (clock::PAL, PAL_FRAME_CYCLES)
     } else {
         (clock::NTSC, NTSC_FRAME_CYCLES)
@@ -1310,6 +1493,7 @@ fn run_routine(
 pub type SharedPlayer = Arc<Mutex<Player>>;
 
 /// Creates a player wrapped for thread-safe sharing.
+#[allow(dead_code)] // kept for simple callers; the app uses the options variant
 pub fn create_shared_player(
     sid_file: &SidFile,
     song: u16,
@@ -1317,8 +1501,34 @@ pub fn create_shared_player(
     chip_override: Option<ChipModel>,
     sampling_method: SamplingMethod,
 ) -> PlayerResult<SharedPlayer> {
-    Player::new(sid_file, song, sample_rate, chip_override, sampling_method)
-        .map(|p| Arc::new(Mutex::new(p)))
+    create_shared_player_with_options(
+        sid_file,
+        song,
+        sample_rate,
+        chip_override,
+        sampling_method,
+        PlayerOptions::default(),
+    )
+}
+
+/// Creates a player wrapped for thread-safe sharing with explicit options.
+pub fn create_shared_player_with_options(
+    sid_file: &SidFile,
+    song: u16,
+    sample_rate: u32,
+    chip_override: Option<ChipModel>,
+    sampling_method: SamplingMethod,
+    options: PlayerOptions,
+) -> PlayerResult<SharedPlayer> {
+    Player::new_with_options(
+        sid_file,
+        song,
+        sample_rate,
+        chip_override,
+        sampling_method,
+        options,
+    )
+    .map(|p| Arc::new(Mutex::new(p)))
 }
 
 /// Locks the player for a UI action, recovering a poisoned mutex instead of

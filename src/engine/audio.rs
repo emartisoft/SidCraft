@@ -42,11 +42,12 @@ impl AudioOutput {
         })
     }
 
-    /// Starts the audio stream. The callback fills a mono `&mut [f32]` buffer;
-    /// samples are duplicated across channels for the device.
+    /// Starts the audio stream. The callback fills a stereo `f32` pair; the
+    /// samples are written to the device's channel layout (mono devices get
+    /// the average of both channels).
     pub fn start<F>(self, fill: F) -> Result<Stream, Box<dyn Error>>
     where
-        F: FnMut(&mut [f32]) + Send + 'static,
+        F: FnMut(&mut [f32], &mut [f32]) + Send + 'static,
     {
         let stream = match self.sample_format {
             SampleFormat::F32 => build_stream::<f32, _>(&self.device, &self.config, fill)?,
@@ -66,20 +67,28 @@ fn build_stream<T, F>(
 ) -> Result<Stream, cpal::BuildStreamError>
 where
     T: SizedSample + FromSample<f32>,
-    F: FnMut(&mut [f32]) + Send + 'static,
+    F: FnMut(&mut [f32], &mut [f32]) + Send + 'static,
 {
     let channels = config.channels as usize;
-    let mut mono = Vec::<f32>::new();
+    let mut left = Vec::<f32>::new();
+    let mut right = Vec::<f32>::new();
     device.build_output_stream(
         config,
         move |output: &mut [T], _: &cpal::OutputCallbackInfo| {
             let frames = output.len() / channels;
-            mono.resize(frames, 0.0);
-            fill(&mut mono);
+            left.resize(frames, 0.0);
+            right.resize(frames, 0.0);
+            fill(&mut left, &mut right);
             for (frame_idx, frame) in output.chunks_mut(channels).enumerate() {
-                let s: T = T::from_sample(mono[frame_idx]);
-                for sample in frame {
-                    *sample = s;
+                let l = left[frame_idx];
+                let r = right[frame_idx];
+                for (channel, sample) in frame.iter_mut().enumerate() {
+                    let value = match channel {
+                        0 => l,
+                        1 => r,
+                        _ => (l + r) * 0.5,
+                    };
+                    *sample = T::from_sample(value);
                 }
             }
         },

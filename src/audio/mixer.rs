@@ -70,6 +70,7 @@ pub struct PcmMixer {
     tx: broadcast::Sender<Bytes>,
     phase: f64,
     prev_sample: f32,
+    prev_right: f32,
 }
 
 impl PcmMixer {
@@ -79,28 +80,39 @@ impl PcmMixer {
             tx,
             phase: 0.0,
             prev_sample: 0.0,
+            prev_right: 0.0,
         }
     }
 
     /// Converts the mixed mono `f32` buffer to 44100 Hz stereo `i16` LE PCM
     /// and broadcasts it. Never blocks.
     pub fn push_mono(&mut self, mono: &[f32]) {
-        if mono.is_empty() {
+        self.push_stereo(mono, mono);
+    }
+
+    /// Converts a stereo `f32` pair to 44100 Hz stereo `i16` LE PCM and
+    /// broadcasts it. Never blocks.
+    pub fn push_stereo(&mut self, left: &[f32], right: &[f32]) {
+        let frames = left.len().min(right.len());
+        if frames == 0 {
             return;
         }
+        let left = &left[..frames];
+        let right = &right[..frames];
 
         // Fast skip when nobody is listening, while keeping resampler state
         // consistent if a client connects mid-track.
         if self.tx.receiver_count() == 0 {
-            self.prev_sample = *mono.last().unwrap_or(&0.0);
+            self.prev_sample = *left.last().unwrap_or(&0.0);
+            self.prev_right = *right.last().unwrap_or(&0.0);
             self.phase = 0.0;
             return;
         }
 
         let bytes = if self.source_sample_rate == STREAM_SAMPLE_RATE {
-            encode_stereo_i16_direct(mono)
+            encode_stereo_i16_direct(left, right)
         } else {
-            self.encode_stereo_i16_resampled(mono)
+            self.encode_stereo_i16_resampled(left, right)
         };
 
         if !bytes.is_empty() {
@@ -109,47 +121,55 @@ impl PcmMixer {
         }
     }
 
-    fn encode_stereo_i16_resampled(&mut self, mono: &[f32]) -> Bytes {
+    fn encode_stereo_i16_resampled(&mut self, left: &[f32], right: &[f32]) -> Bytes {
         let ratio = self.source_sample_rate as f64 / STREAM_SAMPLE_RATE as f64;
-        let est_frames = ((mono.len() as f64) / ratio).ceil() as usize + 2;
+        let est_frames = ((left.len() as f64) / ratio).ceil() as usize + 2;
         let mut buf = BytesMut::with_capacity(est_frames * 4);
 
-        let len = mono.len() as f64;
+        let len = left.len() as f64;
         while self.phase < len {
             let idx = self.phase.floor() as isize;
             let frac = (self.phase - idx as f64) as f32;
-            let s0 = if idx < 0 {
+            let l0 = if idx < 0 {
                 self.prev_sample
             } else {
-                mono[idx as usize]
+                left[idx as usize]
             };
-            let s1 = if idx + 1 < mono.len() as isize {
-                mono[(idx + 1) as usize]
+            let r0 = if idx < 0 {
+                self.prev_right
             } else {
-                mono[mono.len() - 1]
+                right[idx as usize]
             };
-            let interp = s0 + (s1 - s0) * frac;
-            let pcm = f32_to_i16(interp);
-            let le = pcm.to_le_bytes();
-            buf.put_slice(&le);
-            buf.put_slice(&le);
+            let l1 = if idx + 1 < left.len() as isize {
+                left[(idx + 1) as usize]
+            } else {
+                left[left.len() - 1]
+            };
+            let r1 = if idx + 1 < right.len() as isize {
+                right[(idx + 1) as usize]
+            } else {
+                right[right.len() - 1]
+            };
+            let left_interp = l0 + (l1 - l0) * frac;
+            let right_interp = r0 + (r1 - r0) * frac;
+            buf.put_slice(&f32_to_i16(left_interp).to_le_bytes());
+            buf.put_slice(&f32_to_i16(right_interp).to_le_bytes());
             self.phase += ratio;
         }
 
         self.phase -= len;
-        self.prev_sample = mono[mono.len() - 1];
+        self.prev_sample = left[left.len() - 1];
+        self.prev_right = right[right.len() - 1];
         buf.freeze()
     }
 }
 
 #[inline]
-fn encode_stereo_i16_direct(mono: &[f32]) -> Bytes {
-    let mut buf = BytesMut::with_capacity(mono.len() * 4);
-    for &sample in mono {
-        let pcm = f32_to_i16(sample);
-        let le = pcm.to_le_bytes();
-        buf.put_slice(&le);
-        buf.put_slice(&le);
+fn encode_stereo_i16_direct(left: &[f32], right: &[f32]) -> Bytes {
+    let mut buf = BytesMut::with_capacity(left.len() * 4);
+    for (&l, &r) in left.iter().zip(right) {
+        buf.put_slice(&f32_to_i16(l).to_le_bytes());
+        buf.put_slice(&f32_to_i16(r).to_le_bytes());
     }
     buf.freeze()
 }

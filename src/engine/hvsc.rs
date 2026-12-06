@@ -600,6 +600,7 @@ impl StilDatabase {
         let mut entries = HashMap::new();
         let mut current_path: Option<String> = None;
         let mut current_entry = StilEntry::default();
+        let mut in_comment = false;
 
         for line in content.lines() {
             if line.starts_with('/') && line.ends_with(".sid") {
@@ -608,16 +609,64 @@ impl StilDatabase {
                 }
                 current_path = Some(line.to_string());
                 current_entry = StilEntry::default();
+                in_comment = false;
                 continue;
             }
 
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("TITLE:") {
                 current_entry.title = Some(rest.trim().to_string());
+                in_comment = false;
             } else if let Some(rest) = trimmed.strip_prefix("ARTIST:") {
                 current_entry.artist = Some(rest.trim().to_string());
+                in_comment = false;
+            } else if let Some(rest) = trimmed.strip_prefix("AUTHOR:") {
+                // STIL uses AUTHOR in some sections; keep it as artist when absent.
+                if current_entry.artist.is_none() {
+                    current_entry.artist = Some(rest.trim().to_string());
+                }
+                in_comment = false;
             } else if let Some(rest) = trimmed.strip_prefix("COMMENT:") {
-                current_entry.comment = Some(rest.trim().to_string());
+                let value = rest.trim();
+                match current_entry.comment.as_mut() {
+                    Some(existing) if !existing.is_empty() => {
+                        existing.push('\n');
+                        existing.push_str(value);
+                    }
+                    _ => current_entry.comment = Some(value.to_string()),
+                }
+                in_comment = true;
+            } else if let Some(rest) = trimmed.strip_prefix("NAME:") {
+                if current_entry.title.is_none() {
+                    current_entry.title = Some(rest.trim().to_string());
+                }
+                in_comment = false;
+            } else if in_comment {
+                // Continuation of a COMMENT field (indented text in STIL).
+                let cont = line.trim();
+                if cont.is_empty()
+                    || cont.starts_with("BUG:")
+                    || cont.starts_with("DESIGNATION:")
+                    || cont.starts_with("ARTIST:")
+                    || cont.starts_with("TITLE:")
+                    || cont.starts_with("NAME:")
+                    || cont.starts_with("AUTHOR:")
+                    || cont.starts_with('#')
+                    || cont.starts_with('(')
+                {
+                    // A blank line or a new tag/subsong marker ends the comment.
+                    if cont.is_empty() || cont.starts_with('(') || cont.starts_with('#') {
+                        in_comment = false;
+                    }
+                } else if let Some(existing) = current_entry.comment.as_mut() {
+                    existing.push('\n');
+                    existing.push_str(cont);
+                }
+            } else {
+                // Non-comment lines end comment continuation mode.
+                if trimmed.is_empty() {
+                    in_comment = false;
+                }
             }
         }
 
@@ -1069,6 +1118,7 @@ impl HvscBrowser {
 
     /// Picks up to `count` distinct SID paths from the selected collections.
     /// The index is already in memory, so this needs no network access.
+    #[allow(dead_code)] // kept as the browser-level entry point; the filtered list lives in the app
     pub fn random_paths(&self, collections: HvscCollectionFilter, count: usize) -> Vec<String> {
         if !collections.any() || count == 0 {
             return Vec::new();
@@ -1084,6 +1134,17 @@ impl HvscBrowser {
         let mut rng = rand::rng();
         pool.shuffle(&mut rng);
         pool.into_iter().take(take).map(str::to_string).collect()
+    }
+
+    /// Iterates the indexed SID paths that belong to the selected collections.
+    /// The random-list filters in the UI build on this without cloning the index.
+    pub fn paths_in(&self, collections: HvscCollectionFilter) -> Vec<String> {
+        self.search_index
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .filter(|path| collections.matches(path))
+            .map(str::to_string)
+            .collect()
     }
 
     /// URL used to store and fetch a raw file on the active mirror.

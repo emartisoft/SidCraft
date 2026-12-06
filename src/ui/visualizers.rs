@@ -741,5 +741,265 @@ impl SidcraftApp {
         }
     }
 
+    pub(super) fn paint_raster_bars(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+        let inner = self.display_chrome(ui, t, rect, compact);
+        let painter = ui.painter();
+        let palette = c64_palette();
+        let time = ui.input(|i| i.time) as f32;
+        painter.rect_filled(inner, CornerRadius::same(4), Color32::from_rgb(0x10, 0x10, 0x14));
+        let bars = if compact { 5 } else { 7 };
+        let slot = inner.height() / bars as f32;
+        for index in 0..bars {
+            let base = inner.top() + slot * (index as f32 + 0.5);
+            let wobble = (time * 1.7 + index as f32 * 0.8).sin() * slot * 0.28;
+            let thickness = slot * 0.52;
+            let color = palette[(index * 2 + 3) % palette.len()];
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(inner.left(), base + wobble - thickness / 2.0),
+                    pos2(inner.right(), base + wobble + thickness / 2.0),
+                ),
+                CornerRadius::same(2),
+                color,
+            );
+        }
+        painter.text(
+            pos2(inner.right() - 4.0, inner.bottom() - 2.0),
+            Align2::RIGHT_BOTTOM,
+            "C64 RASTER",
+            theme::mono(7.5),
+            Color32::from_white_alpha(120),
+        );
+    }
+
+    pub(super) fn paint_plasma(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+        let inner = self.display_chrome(ui, t, rect, compact);
+        let painter = ui.painter();
+        let palette = c64_palette();
+        let time = ui.input(|i| i.time) as f32 * 1.6;
+        let step = if compact { 8.0 } else { 6.0 };
+        let mut y = inner.top();
+        while y < inner.bottom() {
+            let mut x = inner.left();
+            while x < inner.right() {
+                let fx = (x - inner.left()) * 0.045;
+                let fy = (y - inner.top()) * 0.06;
+                let value = (fx + time).sin()
+                    + (fy - time * 1.2).sin()
+                    + ((fx + fy) * 0.7 + time * 0.6).sin();
+                let index = (((value + 3.0) / 6.0) * (palette.len() - 1) as f32)
+                    .clamp(0.0, (palette.len() - 1) as f32) as usize;
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x, y), pos2(x + step, y + step)),
+                    CornerRadius::ZERO,
+                    palette[index],
+                );
+                x += step;
+            }
+            y += step;
+        }
+    }
+
+    pub(super) fn paint_starfield(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+        let inner = self.display_chrome(ui, t, rect, compact);
+        let painter = ui.painter();
+        painter.rect_filled(inner, CornerRadius::same(4), Color32::BLACK);
+        let time = ui.input(|i| i.time) as f32;
+        let count = if compact { 70 } else { 130 };
+        let center = inner.center();
+        let half_w = inner.width() * 0.5;
+        let half_h = inner.height() * 0.5;
+        for index in 0..count {
+            let seed = index as u32 * 3 + 1;
+            let x0 = hash_unit(seed) * 2.0 - 1.0;
+            let y0 = hash_unit(seed + 1) * 2.0 - 1.0;
+            let base = hash_unit(seed + 2);
+            let z = (base + time * 0.10).fract().max(0.04);
+            let sx = center.x + x0 * half_w / z * 0.55;
+            let sy = center.y + y0 * half_h / z * 0.55;
+            if !inner.contains(pos2(sx, sy)) {
+                continue;
+            }
+            let brightness = (1.0 - z).clamp(0.0, 1.0);
+            let radius = 0.6 + brightness * 2.0;
+            let color = Color32::from_rgb(
+                200 + (brightness * 55.0) as u8,
+                220 + (brightness * 35.0) as u8,
+                255,
+            )
+            .gamma_multiply(0.35 + brightness * 0.65);
+            painter.circle_filled(pos2(sx, sy), radius, color);
+        }
+        painter.text(
+            pos2(inner.left() + 4.0, inner.top() + 2.0),
+            Align2::LEFT_TOP,
+            "STARFIELD",
+            theme::mono(7.5),
+            Color32::from_white_alpha(90),
+        );
+    }
+
+    pub(super) fn paint_checkerboard(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+        let inner = self.display_chrome(ui, t, rect, compact);
+        let painter = ui.painter();
+        let palette = c64_palette();
+        let time = ui.input(|i| i.time) as f32;
+        let cell = if compact { 18.0 } else { 24.0 };
+        let scroll = (time * 26.0) % (cell * 2.0);
+        let rows = (inner.height() / cell).ceil() as usize + 2;
+        let cols = (inner.width() / cell).ceil() as usize + 2;
+        for row in 0..rows {
+            for col in 0..cols {
+                let dark = (row + col) % 2 == 0;
+                let color = if dark { palette[6] } else { palette[14] };
+                let x0 = inner.left() + col as f32 * cell - scroll;
+                let y0 = inner.top() + row as f32 * cell - scroll;
+                let square = Rect::from_min_max(
+                    pos2(x0.max(inner.left()), y0.max(inner.top())),
+                    pos2((x0 + cell).min(inner.right()), (y0 + cell).min(inner.bottom())),
+                );
+                if square.width() > 0.0 && square.height() > 0.0 {
+                    painter.rect_filled(square, CornerRadius::ZERO, color);
+                }
+            }
+        }
+        painter.text(
+            pos2(inner.center().x, inner.bottom() - 3.0),
+            Align2::CENTER_BOTTOM,
+            "LOAD \"*\",8,1",
+            theme::mono(10.0),
+            Color32::from_black_alpha(160),
+        );
+    }
+
+    pub(super) fn paint_registers(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+        let inner = self.display_chrome(ui, t, rect, compact);
+        let painter = ui.painter();
+        if self.registers.is_empty() {
+            painter.text(
+                inner.center(),
+                Align2::CENTER_CENTER,
+                "No SID registers yet",
+                theme::mono(10.0),
+                Color32::from_white_alpha(110),
+            );
+            return;
+        }
+
+        let chips = if compact {
+            1
+        } else {
+            self.registers.len().min(3)
+        };
+        let lines_per_chip = 5;
+        let total_lines = (chips * lines_per_chip).max(1) as f32;
+        let line_h = (inner.height() / total_lines).clamp(10.0, 22.0);
+        let font = theme::mono((line_h * 0.62).clamp(7.0, 10.0));
+        let mut y = inner.top();
+
+        for chip in 0..chips {
+            let registers = &self.registers[chip];
+            let previous = self.registers_prev.get(chip);
+            let changed = |reg: usize| {
+                previous.is_some_and(|prev| prev.get(reg).copied() != Some(registers[reg]))
+            };
+            painter.text(
+                pos2(inner.left(), y),
+                Align2::LEFT_TOP,
+                format!("SID {}  ${:04X}", chip + 1, 0xD400 + chip as u16 * 0x20),
+                font.clone(),
+                t.accent_text,
+            );
+            y += line_h;
+
+            for voice in 0..3 {
+                let base = voice * 7;
+                let freq = u16::from(registers[base])
+                    | (u16::from(registers[base + 1]) << 8);
+                let pulse = u16::from(registers[base + 2])
+                    | (u16::from(registers[base + 3] & 0x0F) << 8);
+                let ctrl = registers[base + 4];
+                let ad = registers[base + 5];
+                let sr = registers[base + 6];
+                let is_changed = (base..base + 7).any(changed);
+                let color = if is_changed {
+                    t.accent
+                } else {
+                    Color32::from_white_alpha(170)
+                };
+                painter.text(
+                    pos2(inner.left() + 4.0, y),
+                    Align2::LEFT_TOP,
+                    format!(
+                        "V{}  FREQ {freq:04X}  PW {pulse:03X}  CTL {ctrl:02X}  AD {ad:02X}  SR {sr:02X}",
+                        voice + 1
+                    ),
+                    font.clone(),
+                    color,
+                );
+                y += line_h;
+            }
+
+            let cutoff = u16::from(registers[21]) | (u16::from(registers[22] & 0x07) << 8);
+            let resonance = registers[23] >> 4;
+            let routing = registers[23] & 0x07;
+            let mode = (registers[24] >> 4) & 0x0F;
+            let volume = registers[24] & 0x0F;
+            let filt_changed = (21..25).any(changed);
+            painter.text(
+                pos2(inner.left() + 4.0, y),
+                Align2::LEFT_TOP,
+                format!(
+                    "FILTER  CUT {cutoff:03X}  RES {resonance}  ROUT {routing:03b}  MODE {mode:X}  VOL {volume}"
+                ),
+                font.clone(),
+                if filt_changed {
+                    t.accent
+                } else {
+                    Color32::from_white_alpha(170)
+                },
+            );
+            y += line_h;
+            if chip + 1 < chips {
+                painter.line_segment(
+                    [pos2(inner.left(), y), pos2(inner.right(), y)],
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(20)),
+                );
+                y += line_h * 0.2;
+            }
+        }
+    }
+
+}
+
+/// C64 palette (Pepto approximations), used by the demo-effect visualisers.
+fn c64_palette() -> [Color32; 16] {
+    [
+        Color32::from_rgb(0x00, 0x00, 0x00),
+        Color32::from_rgb(0xFF, 0xFF, 0xFF),
+        Color32::from_rgb(0x68, 0x37, 0x2B),
+        Color32::from_rgb(0x70, 0xA4, 0xB2),
+        Color32::from_rgb(0x6F, 0x3D, 0x86),
+        Color32::from_rgb(0x58, 0x8D, 0x43),
+        Color32::from_rgb(0x35, 0x28, 0x79),
+        Color32::from_rgb(0xB8, 0xC7, 0x6F),
+        Color32::from_rgb(0x6F, 0x4F, 0x25),
+        Color32::from_rgb(0x43, 0x39, 0x00),
+        Color32::from_rgb(0x9A, 0x67, 0x59),
+        Color32::from_rgb(0x44, 0x44, 0x44),
+        Color32::from_rgb(0x6C, 0x6C, 0x6C),
+        Color32::from_rgb(0x9A, 0xD2, 0x84),
+        Color32::from_rgb(0x6C, 0x5E, 0xB5),
+        Color32::from_rgb(0x95, 0x95, 0x95),
+    ]
+}
+
+/// Deterministic pseudo-random value in `0..1` for the starfield.
+fn hash_unit(seed: u32) -> f32 {
+    let mut value = seed.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    value ^= value >> 15;
+    value = value.wrapping_mul(2_246_822_519);
+    value ^= value >> 13;
+    (value & 0x00FF_FFFF) as f32 / 16_777_215.0
 }
 

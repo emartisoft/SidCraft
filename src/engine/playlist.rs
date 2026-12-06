@@ -184,18 +184,22 @@ impl Playlist {
     }
 
     /// Saves the playlist to an m3u file.
+    ///
+    /// Every entry is preceded by an `#EXTINF` line with the display name, so
+    /// the file reads nicely in other players. Duration is `-1` (unknown):
+    /// SID song lengths are only known when the HVSC duration database is
+    /// loaded, and most players ignore the value for SID anyway.
     pub fn save<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
-        let content: String = self
-            .entries
-            .iter()
-            .map(|e| {
-                if let Some(sub) = e.subsong {
-                    format!("{}@{}\n", e.source, sub)
-                } else {
-                    format!("{}\n", e.source)
-                }
-            })
-            .collect();
+        let mut content = String::from("#EXTM3U\n");
+        for entry in &self.entries {
+            let name = entry.display_name.replace(['\n', '\r'], " ");
+            content.push_str(&format!("#EXTINF:-1,{name}\n"));
+            if let Some(sub) = entry.subsong {
+                content.push_str(&format!("{}@{}\n", entry.source, sub));
+            } else {
+                content.push_str(&format!("{}\n", entry.source));
+            }
+        }
         fs::write(path, content)
     }
 
@@ -321,6 +325,23 @@ pub fn playlist_display_name(path: &Path) -> String {
     path.file_stem()
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_else(|| path.display().to_string())
+}
+
+/// Built-in playlist names that must not be deleted, renamed over, or recreated.
+pub const PROTECTED_PLAYLIST_NAMES: &[&str] =
+    &["Default", "Favourite Top 100 SIDs", "Rated Tunes"];
+
+/// Returns true when `name` matches a protected built-in playlist name.
+pub fn is_protected_playlist_name(name: &str) -> bool {
+    let name = name.trim();
+    PROTECTED_PLAYLIST_NAMES
+        .iter()
+        .any(|protected| protected.eq_ignore_ascii_case(name))
+}
+
+/// Returns true when the playlist file is a protected built-in playlist.
+pub fn is_protected_playlist_path(path: &Path) -> bool {
+    is_protected_playlist_name(&playlist_display_name(path))
 }
 
 #[cfg(test)]

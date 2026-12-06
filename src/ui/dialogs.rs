@@ -443,6 +443,60 @@ impl SidcraftApp {
         }
     }
 
+    /// Shows the full STIL comment for the loaded tune.
+    pub(super) fn stil_comment_window(&mut self, ctx: &egui::Context) {
+        let t = Tokens::get(ctx);
+        let Some(dialog) = self.stil_comment.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new("STIL Comment")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(16)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(
+                    RichText::new(&dialog.title)
+                        .font(theme::semibold(16.0))
+                        .color(t.text),
+                );
+                ui.add_space(8.0);
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for line in dialog.comment.lines() {
+                            let line = line.trim();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(line)
+                                        .font(theme::regular(12.0))
+                                        .color(t.text_muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+                        }
+                    });
+            });
+        if !open {
+            self.stil_comment = None;
+        }
+    }
+
     /// Reports the result of a multi-file drag-and-drop. The dialog is shown in
     /// both the full shell and the mini player; it only reports the outcome and
     /// never changes the current view.

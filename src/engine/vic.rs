@@ -87,6 +87,11 @@ impl Vic {
         self.cycle_in_frame %= self.cycles_per_frame;
     }
 
+    /// True when the VIC is configured for PAL timing.
+    pub const fn is_pal(&self) -> bool {
+        self.cycles_per_frame == PAL_CYCLES_PER_FRAME
+    }
+
     /// Current raster scanline (0..=lines_per_frame - 1).
     #[inline]
     pub fn current_line(&self) -> u16 {
