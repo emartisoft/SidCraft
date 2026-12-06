@@ -1426,6 +1426,7 @@ impl SidcraftApp {
                             let cards = [
                                 (View::Player, "music", "Player", "Watch the voices and control playback"),
                                 (View::Playlist, "list", "Playlist", "Open, reorder and play your m3u tracks"),
+                                (View::History, "clock", "History", "Recently played tunes and ratings"),
                                 (View::Hvsc, "globe", "HVSC browser", "Search the High Voltage SID Collection"),
                                 (View::RandomList, "shuffle", "Random List", "Build a random playlist from HVSC"),
                                 (View::Export, "save", "Export", "Render to WAV, FLAC or MP3"),
@@ -3902,8 +3903,20 @@ impl SidcraftApp {
                                 .font(theme::regular(12.0))
                                 .color(t.text_muted),
                         );
+                        ui.add_space(12.0);
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            for tab in crate::SettingsTab::ALL {
+                                if mode_tab(ui, &t, tab.label(), self.settings_tab == tab).clicked() {
+                                    self.settings_tab = tab;
+                                }
+                            }
+                        });
                         ui.add_space(16.0);
 
+                        match self.settings_tab {
+                            crate::SettingsTab::Appearance => {
                         settings_card(ui, &t, "Appearance", |ui| {
                             ui.label(
                                 RichText::new("Theme")
@@ -4002,7 +4015,8 @@ impl SidcraftApp {
                                 );
                             }
                         });
-
+                            }
+                            crate::SettingsTab::Playback => {
                         settings_card(ui, &t, "Playback", |ui| {
                             ui.label(
                                 RichText::new("Video standard")
@@ -4122,6 +4136,29 @@ impl SidcraftApp {
                             }
                         });
 
+                        settings_card(ui, &t, "Emulation", |ui| {
+                            property_row(ui, &t, "SID chip", self.chip_label());
+                            property_row(ui, &t, "Clock", self.clock_label());
+                            property_row(ui, &t, "Chips in tune", self.sid_count_label());
+                            property_row(ui, &t, "Subsong", &format!("{} / {}", self.current_song, self.total_songs));
+                            ui.add_space(8.0);
+                            let mut ekv = self.ekv_filter;
+                            if ui.checkbox(&mut ekv, "EKV transistor filter").changed() {
+                                self.set_ekv_filter(ekv);
+                            }
+                            if secondary_button(ui, &t, "Cycle SID chip model").clicked() {
+                                self.cycle_chip_model();
+                            }
+                        });
+
+                        settings_card(ui, &t, "Audio", |ui| {
+                            property_row(ui, &t, "Output rate", &format!("{} Hz", self.sample_rate));
+                            property_row(ui, &t, "Resampling", &format!("{:?}", self.sampling_method));
+                            property_row(ui, &t, "Voices", &self.vu_meter.voice_count().to_string());
+                            property_row(ui, &t, "Status", if self.paused { "Paused" } else { "Playing" });
+                        });
+                            }
+                            crate::SettingsTab::MiniPlayer => {
                         settings_card(ui, &t, "Mini player", |ui| {
                             ui.label(
                                 RichText::new("Opacity")
@@ -4159,7 +4196,8 @@ impl SidcraftApp {
                                 .color(t.text_faint),
                             );
                         });
-
+                            }
+                            crate::SettingsTab::Playlists => {
                         settings_card(ui, &t, "Playlists", |ui| {
                             let mut show = self.config.show_favourite_top_100;
                             if ui.checkbox(&mut show, "Favourite Top 100 SIDs").changed() {
@@ -4195,7 +4233,8 @@ impl SidcraftApp {
                                 .color(t.text_faint),
                             );
                         });
-
+                            }
+                            crate::SettingsTab::HvscMirrors => {
                         settings_card(ui, &t, "HVSC mirrors", |ui| {
                             ui.label(
                                 RichText::new(
@@ -4304,29 +4343,8 @@ impl SidcraftApp {
                                 .color(t.text_faint),
                             );
                         });
-
-                        settings_card(ui, &t, "Playback", |ui| {
-                            property_row(ui, &t, "SID chip", self.chip_label());
-                            property_row(ui, &t, "Clock", self.clock_label());
-                            property_row(ui, &t, "Chips in tune", self.sid_count_label());
-                            property_row(ui, &t, "Subsong", &format!("{} / {}", self.current_song, self.total_songs));
-                            ui.add_space(8.0);
-                            let mut ekv = self.ekv_filter;
-                            if ui.checkbox(&mut ekv, "EKV transistor filter").changed() {
-                                self.set_ekv_filter(ekv);
                             }
-                            if secondary_button(ui, &t, "Cycle SID chip model").clicked() {
-                                self.cycle_chip_model();
-                            }
-                        });
-
-                        settings_card(ui, &t, "Audio", |ui| {
-                            property_row(ui, &t, "Output rate", &format!("{} Hz", self.sample_rate));
-                            property_row(ui, &t, "Resampling", &format!("{:?}", self.sampling_method));
-                            property_row(ui, &t, "Voices", &self.vu_meter.voice_count().to_string());
-                            property_row(ui, &t, "Status", if self.paused { "Paused" } else { "Playing" });
-                        });
-
+                            crate::SettingsTab::DjAnnouncements => {
                         settings_card(ui, &t, "DJ announcements (Kokoro TTS)", |ui| {
                             ui.label(
                                 RichText::new(
@@ -4578,7 +4596,8 @@ impl SidcraftApp {
                                 );
                             }
                         });
-
+                            }
+                            crate::SettingsTab::Updates => {
                         settings_card(ui, &t, "Updates", |ui| {
                             let mut check = self.config.check_updates;
                             if ui
@@ -4620,6 +4639,8 @@ impl SidcraftApp {
                                 }
                             });
                         });
+                            }
+                        }
                     });
             });
     }

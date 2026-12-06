@@ -87,6 +87,43 @@ pub enum ConnectTab {
     Control,
 }
 
+/// Active tab inside the `Settings` panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Playback,
+    MiniPlayer,
+    Playlists,
+    HvscMirrors,
+    DjAnnouncements,
+    Updates,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 7] = [
+        Self::Appearance,
+        Self::Playback,
+        Self::MiniPlayer,
+        Self::Playlists,
+        Self::HvscMirrors,
+        Self::DjAnnouncements,
+        Self::Updates,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Playback => "Playback",
+            Self::MiniPlayer => "Mini player",
+            Self::Playlists => "Playlists",
+            Self::HvscMirrors => "HVSC mirrors",
+            Self::DjAnnouncements => "DJ announcements (Kokoro TTS)",
+            Self::Updates => "Updates",
+        }
+    }
+}
+
 impl View {
     pub fn label(self) -> &'static str {
         match self {
@@ -1074,6 +1111,7 @@ pub struct SidcraftApp {
     pub stream_port: u16,
     pub control_port: u16,
     pub connect_tab: ConnectTab,
+    pub settings_tab: SettingsTab,
     pub lan_ip: String,
     pub qr_stream_tex: Option<(String, egui::TextureHandle)>,
     pub qr_control_tex: Option<(String, egui::TextureHandle)>,
@@ -1583,6 +1621,7 @@ impl SidcraftApp {
             stream_port,
             control_port,
             connect_tab: ConnectTab::Stream,
+            settings_tab: SettingsTab::Appearance,
             lan_ip: detect_lan_ip(),
             qr_stream_tex: None,
             qr_control_tex: None,
