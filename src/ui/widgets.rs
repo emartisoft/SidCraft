@@ -678,6 +678,26 @@ pub(super) fn property_row(ui: &mut egui::Ui, t: &Tokens, label: &str, value: &s
 }
 
 pub(super) fn property_row_right(ui: &mut egui::Ui, t: &Tokens, label: &str, value: &str) {
+    property_row_right_inner(ui, t, label, value, None);
+}
+
+pub(super) fn property_row_right_elided(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    label: &str,
+    value: &str,
+    max_chars: usize,
+) {
+    property_row_right_inner(ui, t, label, value, Some(max_chars));
+}
+
+fn property_row_right_inner(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    label: &str,
+    value: &str,
+    max_chars: Option<usize>,
+) {
     ui.horizontal(|ui| {
         // Fixed-width cell with a right-to-left layout so the label hugs the
         // value column instead of the left edge.
@@ -695,11 +715,22 @@ pub(super) fn property_row_right(ui: &mut egui::Ui, t: &Tokens, label: &str, val
                 );
             },
         );
-        ui.label(
-            RichText::new(value)
+        let (display, truncated) = match max_chars {
+            Some(limit) if value.chars().count() > limit => {
+                let mut s: String = value.chars().take(limit).collect();
+                s.push_str("...");
+                (std::borrow::Cow::Owned(s), true)
+            }
+            _ => (std::borrow::Cow::Borrowed(value), false),
+        };
+        let resp = ui.label(
+            RichText::new(display.as_ref())
                 .font(theme::regular(11.5))
                 .color(t.text_muted),
         );
+        if truncated {
+            resp.on_hover_text(value);
+        }
     });
 }
 

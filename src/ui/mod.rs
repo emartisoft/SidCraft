@@ -1177,38 +1177,27 @@ impl SidcraftApp {
                                         entry.comment.clone(),
                                     )
                                 });
+                                let mut stil_comment_data: Option<(String, String)> = None;
                                 if let Some((title, artist, comment)) = &stil {
                                     if let Some(title) = title {
-                                        property_row_right(ui, &t, "STIL title", title);
+                                        property_row_right_elided(ui, &t, "STIL title", title, 25);
                                     }
                                     if let Some(artist) = artist {
-                                        property_row_right(ui, &t, "STIL artist", artist);
+                                        property_row_right_elided(
+                                            ui,
+                                            &t,
+                                            "STIL artist",
+                                            artist,
+                                            25,
+                                        );
                                     }
                                     if let Some(comment) = comment {
-                                        ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(14.0);
-                                            let link = ui.add(
-                                                egui::Label::new(
-                                                    RichText::new("STIL Comment")
-                                                        .font(theme::regular(12.0))
-                                                        .color(t.accent_text)
-                                                        .underline(),
-                                                )
-                                                .sense(Sense::click()),
-                                            );
-                                            if link
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .clicked()
-                                            {
-                                                self.stil_comment = Some(StilCommentDialog {
-                                                    title: title
-                                                        .clone()
-                                                        .unwrap_or_else(|| self.sid_file.name.clone()),
-                                                    comment: comment.clone(),
-                                                });
-                                            }
-                                        });
+                                        stil_comment_data = Some((
+                                            title
+                                                .clone()
+                                                .unwrap_or_else(|| self.sid_file.name.clone()),
+                                            comment.clone(),
+                                        ));
                                     }
                                 }
                                 let load = self.sid_file.load_address;
@@ -1232,25 +1221,47 @@ impl SidcraftApp {
                                 );
                                 property_row_right(ui, &t, "Filter", if self.ekv_filter { "EKV on" } else { "Standard" });
 
-                                if self.active_sid_hvsc_path().is_some() {
-                                    ui.add_space(16.0);
-                                    section_title(ui, &t, "Releases Using This SID");
-                                    ui.add_space(4.0);
+                                let has_releases = self.active_sid_hvsc_path().is_some();
+                                if has_releases || stil_comment_data.is_some() {
+                                    ui.add_space(12.0);
                                     ui.horizontal(|ui| {
                                         ui.add_space(14.0);
-                                        let fetch = ui.add(
-                                            egui::Label::new(
-                                                RichText::new("Fetch Releases")
-                                                    .font(theme::regular(12.0))
-                                                    .color(t.accent_text)
-                                                    .underline(),
-                                            )
-                                            .sense(egui::Sense::click()),
-                                        );
-                                        let fetch =
-                                            fetch.on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        if fetch.clicked() {
-                                            self.fetch_sid_releases();
+                                        if has_releases {
+                                            let fetch = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("Releases using this SID")
+                                                        .font(theme::regular(12.0))
+                                                        .color(t.accent_text)
+                                                        .underline(),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            );
+                                            let fetch = fetch
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if fetch.clicked() {
+                                                self.fetch_sid_releases();
+                                            }
+                                            if stil_comment_data.is_some() {
+                                                ui.add_space(12.0);
+                                            }
+                                        }
+                                        if let Some((title, comment)) = stil_comment_data {
+                                            let link = ui.add(
+                                                egui::Label::new(
+                                                    RichText::new("STIL Comment")
+                                                        .font(theme::regular(12.0))
+                                                        .color(t.accent_text)
+                                                        .underline(),
+                                                )
+                                                .sense(Sense::click()),
+                                            );
+                                            if link
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                self.stil_comment =
+                                                    Some(StilCommentDialog { title, comment });
+                                            }
                                         }
                                     });
                                 }
