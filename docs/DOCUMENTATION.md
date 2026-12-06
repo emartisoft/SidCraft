@@ -139,6 +139,58 @@ such as RPM Fusion may be required to access the FFmpeg package. On Arch Linux:
 sudo pacman -S ffmpeg
 ```
 
+## Command-line render / export (CLI)
+
+SidCraft can render a SID tune (or a whole M3U playlist) to audio without opening the GUI.
+
+**Syntax**
+
+```text
+sidcraft render <INPUT> [OPTIONS]
+```
+
+- `<INPUT>`: a `.sid` file, or an `.m3u` playlist.
+- Default format is WAV. Use `--mp3` or `--flac` to select another format.
+- MP3/FLAC require FFmpeg (see FFmpeg section above). WAV does not.
+- If `--output` is omitted, files are written next to the input (or to the current working directory, depending on the input path).
+
+**Options**
+
+- `-o, --output <DIR>`: output directory.
+- `--subsong <N>`: subsong to render (default: tune start song).
+- `--duration <SECONDS>`: render duration in seconds (default: 180). When HVSC song lengths are available, playlist renders use the known length.
+- `--wav`: write WAV (default).
+- `--flac`: write FLAC (requires FFmpeg).
+- `--mp3`: write MP3 (requires FFmpeg).
+- `--mp3-bitrate <KBPS>`: MP3 bitrate (default: 192).
+
+**Examples**
+
+```powershell
+# Show help
+sidcraft render --help
+
+# Render one SID to WAV (default)
+sidcraft render .\No_Bounds.sid
+
+# Render one SID to MP3 (FFmpeg required)
+sidcraft render .\No_Bounds.sid --mp3 --mp3-bitrate 192
+
+# Render one SID to FLAC into a specific folder
+sidcraft render .\No_Bounds.sid --flac -o .\exports
+
+# Render a specific subsong for a fixed duration
+sidcraft render .\No_Bounds.sid --wav --subsong 1 --duration 180
+
+# Render a whole playlist
+sidcraft render .\mylist.m3u --wav -o .\exports
+```
+
+**Notes**
+
+- If `--mp3`/`--flac` fails, verify FFmpeg is installed and available (`ffmpeg -version`), or set `FFMPEG_PATH`.
+- Run the command from a terminal to see progress and error messages.
+
 ## Building from source
 
 SidCraft uses the Rust 2024 edition and requires Rust 1.85 or newer. If Rust

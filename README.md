@@ -8,14 +8,19 @@ SidCraft is a Rust-based desktop player for Commodore 64 SID music files in PSID
 - Drag and drop SID files or M3U playlists onto the main window or mini player. Mixed SID/M3U drops are rejected.
 - Emulate C64 SID audio, including tunes that use one, two, or three SID chips. Choose the SID model and the EKV or standard MOS 6581 filter, which is remembered between sessions.
 - Play, pause, stop, and seek. Shuffle and repeat playback.
-- Create, manage, and save M3U playlists.
+- Create, manage, and save M3U playlists. Resume the last active playlist/track on launch (optional).
 - Browse and search an HVSC mirror by title, author, or path. Download tunes from the browser and play them. Settings can also download the complete HVSC release archive into a folder you choose, extract it with progress, and register its `C64Music` folder as the active mirror.
-- Generate random playlists from the HVSC index (5–100 tracks, from Demos, Games, and/or Musicians) and save them to the library.
-- Choose from eight visualisations: envelope, VU meter, spectrum, spectrogram, oscilloscope, piano roll, filter, and ADSR.
+- Generate random playlists from the HVSC index (5-100 tracks, from Demos, Games, and/or Musicians) and save them to the library. Filter by composer, year, chip count, PSID/RSID, and PAL/NTSC (header filters work with a local HVSC folder).
+- Show STIL metadata (title/artist/comment) and identify the SID player/routine when available.
+- Rate tunes (1-5 stars), track play counts, and keep a play history. Starred tunes are kept in a "Rated Tunes" playlist (sorted by recent activity); 0-star tunes are removed from it.
+- Choose from visualisations including envelope, VU meter, spectrum, spectrogram, oscilloscope, piano roll, filter, ADSR, C64-style demo effects, and a SID register view.
 - Use a frameless mini player (Ctrl+M) with transport controls, a progress bar, and a compact visualisation. Resize it, adjust its opacity, or set it to start on launch.
-- Export tunes to WAV, FLAC, or MP3, with control over duration, fade-out, sample rate, and gain. Mute individual voices.
+- Export tunes to WAV, FLAC, or MP3, with control over duration, fade-out, sample rate, and gain. Mute individual voices. Exports can include metadata tags (title/artist/album/year/comment).
+- Render from the command line (single SID or playlist) to WAV/FLAC/MP3 without opening the GUI.
 - Streams real-time 44.1 kHz, 16-bit stereo PCM audio from SidCraft to other devices on your local network. Open the WAV stream URL in any web browser or media player (such as VLC), or use the raw PCM endpoint with ffplay.
 - Control SidCraft wirelessly from any phone or browser on the same LAN using the built-in WebSocket remote control interface (port `8580`), showing live track and composer info, DJ announcement status, and playlists. The **Connect** panel displays your detected LAN URLs and QR codes for instant access to both the stream and remote control.
+- OS media controls / Now Playing integration (media keys, play/pause/next/previous, track metadata).
+- Override PAL/NTSC timing and set per-SID stereo panning (Auto/Mono/Preset/Custom).
 - DJ announcements with Kokoro-82M: shortly after a track starts, the DJ says its title and composer over the uninterrupted music (tracks under 30 seconds are skipped). Kokoro starts rendering as soon as the track begins, and the voice plays as soon as it is ready. Tracks longer than 30 seconds fade out over their final two seconds before advancing. Choose the model folder, voice, language, speed and music ducking level in Settings; the model files can be downloaded into that folder from the Settings panel.
 - Check for updates from GitHub, automatically or on demand. Updates are verified with SHA-256 before installation.
 - Choose system, light, or dark theme.

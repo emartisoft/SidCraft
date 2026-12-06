@@ -3043,7 +3043,7 @@ impl SidcraftApp {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if secondary_button(ui, &t, "Choose SID file…").clicked()
                                             && let Some(path) = rfd::FileDialog::new()
-                                                .add_filter("SID tunes", &["sid", "mus"])
+                                                .add_filter("SID tunes", &["sid"])
                                                 .pick_file()
                                         {
                                             match SidFile::load(&path) {

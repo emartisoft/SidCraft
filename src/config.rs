@@ -17,7 +17,7 @@ pub struct CliArgs {
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 
-    /// Optional SID tune (.sid/.mus) or playlist (.m3u) file to open on startup.
+    /// Optional SID tune (.sid) or playlist (.m3u) file to open on startup.
     pub file: Option<PathBuf>,
 
     /// Bind address for the audio stream HTTP server.
@@ -57,7 +57,7 @@ pub enum CliCommand {
 /// Arguments for `sidcraft render`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct RenderArgs {
-    /// SID tune (.sid/.mus) or playlist (.m3u) to render.
+    /// SID tune (.sid) or playlist (.m3u) to render.
     pub input: PathBuf,
 
     /// Output directory (defaults to the input file's folder).

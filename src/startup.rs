@@ -24,7 +24,7 @@ use interprocess::local_socket::prelude::*;
 use interprocess::local_socket::{GenericNamespaced, ListenerOptions};
 
 /// File extensions the app can open directly.
-const OPEN_EXTENSIONS: [&str; 3] = ["sid", "mus", "m3u"];
+const OPEN_EXTENSIONS: [&str; 2] = ["sid", "m3u"];
 
 /// Extensions of playlist files, which become the active playlist.
 const PLAYLIST_EXTENSIONS: [&str; 1] = ["m3u"];

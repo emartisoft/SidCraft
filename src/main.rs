@@ -2457,7 +2457,7 @@ impl SidcraftApp {
 
     pub fn open_file_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("SID Files", &["sid", "mus"])
+            .add_filter("SID Files", &["sid"])
             .add_filter("Playlists", &["m3u"])
             .pick_file()
         {
@@ -2522,8 +2522,7 @@ impl SidcraftApp {
     /// True when `path` has the `.sid` extension accepted from drag-and-drop.
     ///
     /// Drag-and-drop deliberately accepts only `.sid` and `.m3u`; other
-    /// extensions (including `.mus`, which the file dialog still opens) are
-    /// ignored without any feedback.
+    /// extensions are ignored without any feedback.
     fn is_dropped_sid(path: &Path) -> bool {
         path.extension()
             .and_then(|extension| extension.to_str())
@@ -3674,7 +3673,7 @@ impl SidcraftApp {
     /// played.
     pub fn add_files_dialog(&mut self) {
         if let Some(paths) = rfd::FileDialog::new()
-            .add_filter("SID Files", &["sid", "mus"])
+            .add_filter("SID Files", &["sid"])
             .pick_files()
         {
             let mut added_count = 0usize;
@@ -5052,25 +5051,33 @@ fn run_render_command(args: &config::RenderArgs) -> i32 {
         run_export_job(tracks, settings, browser, destination, tx, cancel, true);
     });
 
-    let mut finished = false;
     let mut report = None;
-    while let Ok(msg) = rx.try_recv() {
-        if let ExportMsg::Finished(result) = msg {
-            finished = true;
-            report = Some(result);
-            break;
+    for msg in rx {
+        match msg {
+            ExportMsg::Track {
+                done,
+                total,
+                current,
+                failed,
+                ..
+            } => {
+                println!("[{done}/{total}] {current} (failed: {failed})");
+            }
+            ExportMsg::Finished(result) => {
+                report = Some(result);
+                break;
+            }
         }
-        if let ExportMsg::Track { .. } = msg {}
     }
-    if !finished {
+    let Some(report) = report else {
         eprintln!("Render worker stopped unexpectedly");
         return 1;
-    }
-    let report = report.expect("worker reported Finished");
+    };
     for failure in &report.failures {
-        eprintln!("Failed: {}", failure.name);
+        eprintln!("Failed: {} - {}", failure.name, failure.error);
     }
     if !report.failures.is_empty() || report.cancelled {
+        eprintln!("Render failed.");
         return 1;
     }
     println!(
@@ -5343,6 +5350,76 @@ fn attach_parent_console() {
 #[cfg(not(windows))]
 fn attach_parent_console() {}
 
+/// When a GUI-subsystem app attaches to an existing console, the shell has
+/// already printed its prompt. Sending Enter makes the shell print a fresh prompt
+/// after our output.
+#[cfg(windows)]
+fn nudge_console_prompt() {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeyEventRecord {
+        key_down: i32,
+        repeat_count: u16,
+        virtual_key_code: u16,
+        virtual_scan_code: u16,
+        u_char: u16,
+        control_key_state: u32,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InputRecordEvent {
+        key_event: KeyEventRecord,
+        _pad: [u32; 4],
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InputRecord {
+        event_type: u16,
+        _pad: u16,
+        event: InputRecordEvent,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+        fn WriteConsoleInputW(
+            handle: *mut std::ffi::c_void,
+            buffer: *const InputRecord,
+            length: u32,
+            written: *mut u32,
+        ) -> i32;
+    }
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const KEY_EVENT: u16 = 0x0001;
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        if handle.is_null() || handle as isize == -1 {
+            return;
+        }
+        let make = |down: i32| InputRecord {
+            event_type: KEY_EVENT,
+            _pad: 0,
+            event: InputRecordEvent {
+                key_event: KeyEventRecord {
+                    key_down: down,
+                    repeat_count: 1,
+                    virtual_key_code: 0x0D, // VK_RETURN
+                    virtual_scan_code: 0x1C,
+                    u_char: b'\r' as u16,
+                    control_key_state: 0,
+                },
+            },
+        };
+        let records = [make(1), make(0)];
+        let mut written = 0u32;
+        let _ = WriteConsoleInputW(handle, records.as_ptr(), 2, &mut written);
+    }
+}
+
+#[cfg(not(windows))]
+fn nudge_console_prompt() {}
+
 fn main() -> eframe::Result<()> {
     attach_parent_console();
     // Initialize structured logging for network servers and player core.
@@ -5366,7 +5443,9 @@ fn main() -> eframe::Result<()> {
 
     // Headless mode: render audio without opening the GUI.
     if let Some(render_args) = server_config.render.clone() {
-        std::process::exit(run_render_command(&render_args));
+        let code = run_render_command(&render_args);
+        nudge_console_prompt();
+        std::process::exit(code);
     }
 
     // Must run before the window is created so the task bar button picks up
