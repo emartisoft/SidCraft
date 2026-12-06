@@ -79,16 +79,23 @@ where
             left.resize(frames, 0.0);
             right.resize(frames, 0.0);
             fill(&mut left, &mut right);
-            for (frame_idx, frame) in output.chunks_mut(channels).enumerate() {
-                let l = left[frame_idx];
-                let r = right[frame_idx];
-                for (channel, sample) in frame.iter_mut().enumerate() {
-                    let value = match channel {
-                        0 => l,
-                        1 => r,
-                        _ => (l + r) * 0.5,
-                    };
-                    *sample = T::from_sample(value);
+            if channels == 2 {
+                for (frame_idx, frame) in output.chunks_exact_mut(2).enumerate() {
+                    frame[0] = T::from_sample(left[frame_idx]);
+                    frame[1] = T::from_sample(right[frame_idx]);
+                }
+            } else {
+                for (frame_idx, frame) in output.chunks_mut(channels).enumerate() {
+                    let l = left[frame_idx];
+                    let r = right[frame_idx];
+                    for (channel, sample) in frame.iter_mut().enumerate() {
+                        let value = match channel {
+                            0 => l,
+                            1 => r,
+                            _ => (l + r) * 0.5,
+                        };
+                        *sample = T::from_sample(value);
+                    }
                 }
             }
         },

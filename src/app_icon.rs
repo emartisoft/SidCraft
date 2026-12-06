@@ -48,8 +48,14 @@ pub fn color_image() -> Option<ColorImage> {
 /// The texture is cached by egui under `name`, so repeated calls with the
 /// same name reuse the same handle instead of uploading again.
 pub fn texture(ctx: &eframe::egui::Context) -> Option<TextureHandle> {
+    let id = eframe::egui::Id::new("sidcraft-icon");
+    if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+        return Some(tex);
+    }
     let image = color_image()?;
-    Some(ctx.load_texture("sidcraft-icon", image, TextureOptions::LINEAR))
+    let tex = ctx.load_texture("sidcraft-icon", image, TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
 }
 
 /// Gives the process an explicit identity on Windows.

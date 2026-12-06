@@ -126,40 +126,30 @@ impl PcmMixer {
         let est_frames = ((left.len() as f64) / ratio).ceil() as usize + 2;
         let mut buf = BytesMut::with_capacity(est_frames * 4);
 
+        let last_idx = left.len() - 1;
         let len = left.len() as f64;
+        while self.phase < 0.0 && self.phase < len {
+            let frac = (self.phase + 1.0) as f32;
+            let left_interp = self.prev_sample + (left[0] - self.prev_sample) * frac;
+            let right_interp = self.prev_right + (right[0] - self.prev_right) * frac;
+            buf.put_i16_le(f32_to_i16(left_interp));
+            buf.put_i16_le(f32_to_i16(right_interp));
+            self.phase += ratio;
+        }
         while self.phase < len {
-            let idx = self.phase.floor() as isize;
+            let idx = self.phase as usize;
             let frac = (self.phase - idx as f64) as f32;
-            let l0 = if idx < 0 {
-                self.prev_sample
-            } else {
-                left[idx as usize]
-            };
-            let r0 = if idx < 0 {
-                self.prev_right
-            } else {
-                right[idx as usize]
-            };
-            let l1 = if idx + 1 < left.len() as isize {
-                left[(idx + 1) as usize]
-            } else {
-                left[left.len() - 1]
-            };
-            let r1 = if idx + 1 < right.len() as isize {
-                right[(idx + 1) as usize]
-            } else {
-                right[right.len() - 1]
-            };
-            let left_interp = l0 + (l1 - l0) * frac;
-            let right_interp = r0 + (r1 - r0) * frac;
-            buf.put_slice(&f32_to_i16(left_interp).to_le_bytes());
-            buf.put_slice(&f32_to_i16(right_interp).to_le_bytes());
+            let next = (idx + 1).min(last_idx);
+            let left_interp = left[idx] + (left[next] - left[idx]) * frac;
+            let right_interp = right[idx] + (right[next] - right[idx]) * frac;
+            buf.put_i16_le(f32_to_i16(left_interp));
+            buf.put_i16_le(f32_to_i16(right_interp));
             self.phase += ratio;
         }
 
         self.phase -= len;
-        self.prev_sample = left[left.len() - 1];
-        self.prev_right = right[right.len() - 1];
+        self.prev_sample = left[last_idx];
+        self.prev_right = right[last_idx];
         buf.freeze()
     }
 }
@@ -168,8 +158,8 @@ impl PcmMixer {
 fn encode_stereo_i16_direct(left: &[f32], right: &[f32]) -> Bytes {
     let mut buf = BytesMut::with_capacity(left.len() * 4);
     for (&l, &r) in left.iter().zip(right) {
-        buf.put_slice(&f32_to_i16(l).to_le_bytes());
-        buf.put_slice(&f32_to_i16(r).to_le_bytes());
+        buf.put_i16_le(f32_to_i16(l));
+        buf.put_i16_le(f32_to_i16(r));
     }
     buf.freeze()
 }

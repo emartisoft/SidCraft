@@ -185,21 +185,33 @@ impl Vic {
         if elapsed == 0 {
             return;
         }
-        let prev_line = self.current_line();
-        self.cycle_in_frame =
-            ((u64::from(self.cycle_in_frame) + elapsed) % u64::from(self.cycles_per_frame)) as u32;
-        let new_line = self.current_line();
+        let check_raster = self.raster_compare < self.lines_per_frame;
+        let prev_line = if check_raster {
+            self.current_line()
+        } else {
+            0
+        };
+        let next_cycle = u64::from(self.cycle_in_frame) + elapsed;
+        let frame_cycles = u64::from(self.cycles_per_frame);
+        self.cycle_in_frame = if next_cycle < frame_cycles {
+            next_cycle as u32
+        } else {
+            (next_cycle % frame_cycles) as u32
+        };
 
-        if prev_line != new_line && self.raster_compare < self.lines_per_frame {
-            let matched = if prev_line < new_line {
-                self.raster_compare > prev_line && self.raster_compare <= new_line
-            } else {
-                self.raster_compare > prev_line || self.raster_compare <= new_line
-            };
-            if matched {
-                // The flag is independent of the mask: polling tunes read $D019
-                // directly, while `irq_line` applies the mask for CPU dispatch.
-                self.irq_flag |= 0x01;
+        if check_raster {
+            let new_line = self.current_line();
+            if prev_line != new_line {
+                let matched = if prev_line < new_line {
+                    self.raster_compare > prev_line && self.raster_compare <= new_line
+                } else {
+                    self.raster_compare > prev_line || self.raster_compare <= new_line
+                };
+                if matched {
+                    // The flag is independent of the mask: polling tunes read $D019
+                    // directly, while `irq_line` applies the mask for CPU dispatch.
+                    self.irq_flag |= 0x01;
+                }
             }
         }
     }

@@ -778,6 +778,7 @@ impl SidcraftApp {
         let palette = c64_palette();
         let time = ui.input(|i| i.time) as f32 * 1.6;
         let step = if compact { 8.0 } else { 6.0 };
+        let mut shapes = Vec::new();
         let mut y = inner.top();
         while y < inner.bottom() {
             let mut x = inner.left();
@@ -789,15 +790,16 @@ impl SidcraftApp {
                     + ((fx + fy) * 0.7 + time * 0.6).sin();
                 let index = (((value + 3.0) / 6.0) * (palette.len() - 1) as f32)
                     .clamp(0.0, (palette.len() - 1) as f32) as usize;
-                painter.rect_filled(
+                shapes.push(egui::Shape::rect_filled(
                     Rect::from_min_max(pos2(x, y), pos2(x + step, y + step)),
                     CornerRadius::ZERO,
                     palette[index],
-                );
+                ));
                 x += step;
             }
             y += step;
         }
+        painter.extend(shapes);
     }
 
     pub(super) fn paint_starfield(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {

@@ -214,26 +214,27 @@ fn tick_timer(
         *icr_pending |= icr_bit;
         return 1;
     }
-    let mut remaining = ticks;
-    let mut underflows = 0u64;
-    while remaining > 0 {
-        let to_underflow = u64::from(*counter) + 1;
-        if remaining < to_underflow {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                *counter -= remaining as u16;
-            }
-            return underflows;
+    let to_underflow = u64::from(*counter) + 1;
+    if ticks < to_underflow {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *counter -= ticks as u16;
         }
-        remaining -= to_underflow;
-        underflows += 1;
-        *icr_pending |= icr_bit;
-        if *cr & CRA_MODE_ONESHOT != 0 {
-            *cr &= !CRA_START;
-            *counter = latch;
-            return underflows;
-        }
-        *counter = latch;
+        return 0;
     }
-    underflows
+    *icr_pending |= icr_bit;
+    if *cr & CRA_MODE_ONESHOT != 0 {
+        *cr &= !CRA_START;
+        *counter = latch;
+        return 1;
+    }
+    let remaining = ticks - to_underflow;
+    let period = u64::from(latch) + 1;
+    let extra_underflows = remaining / period;
+    let into_period = remaining % period;
+    #[allow(clippy::cast_possible_truncation)]
+    {
+        *counter = latch - into_period as u16;
+    }
+    1 + extra_underflows
 }

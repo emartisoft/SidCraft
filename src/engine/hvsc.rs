@@ -9,7 +9,6 @@
 
 use crate::engine::sid_file::SidFile;
 use rand::seq::SliceRandom;
-use reqwest::blocking::Client;
 use sevenz_rust2::{Archive, decompress_file_with_extract_fn};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -40,7 +39,15 @@ pub fn fetch_bytes(source: &str) -> io::Result<Vec<u8>> {
 
 /// Latin-1 maps directly to Unicode code points (each byte == codepoint).
 fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+    if bytes.is_ascii() {
+        // SAFETY: ASCII bytes are valid UTF-8.
+        return unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        out.push(b as char);
+    }
+    out
 }
 
 /// Fetches text from a URL or local path, treating bytes as Latin-1.
@@ -293,17 +300,21 @@ fn download_archive(
     release: u32,
     mut report: impl FnMut(HvscDownloadProgress),
 ) -> Result<(), String> {
-    let client = Client::builder()
-        .user_agent(concat!("SidCraft/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| format!("Could not create the download client: {error}"))?;
-    let mut response = client
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .user_agent(concat!("SidCraft/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    );
+    let response = agent
         .get(url)
-        .send()
-        .map_err(|error| format!("Download request failed: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("HVSC download failed: {error}"))?;
-    let total = response.content_length();
+        .call()
+        .map_err(|error| format!("Download request failed: {error}"))?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let mut reader = response.into_body().into_reader();
     let mut tmp_name = dest.as_os_str().to_os_string();
     tmp_name.push(".part");
     let tmp = PathBuf::from(tmp_name);
@@ -315,7 +326,7 @@ fn download_archive(
         let mut done = 0u64;
         let mut last_step: Option<u64> = None;
         loop {
-            let read = response
+            let read = reader
                 .read(&mut buffer)
                 .map_err(|error| format!("Could not read the HVSC download: {error}"))?;
             if read == 0 {
@@ -525,15 +536,6 @@ pub fn clear_cache() {
     }
 }
 
-/// Reads a file as Latin-1 or UTF-8.
-fn read_file(path: &Path, latin1: bool) -> io::Result<String> {
-    if latin1 {
-        Ok(decode_latin1(&fs::read(path)?))
-    } else {
-        fs::read_to_string(path)
-    }
-}
-
 /// Gives each mirror its own cache entry so switching mirrors cannot reuse
 /// another collection's STIL or song lengths.
 fn cache_file_name(base_url: &str, cache_name: &str) -> String {
@@ -552,7 +554,7 @@ fn fetch_with_cache(
     let cache_path = cache_dir().map(|d| d.join(cache_file_name(base_url, cache_name)));
 
     if let Some(ref path) = cache_path {
-        match read_file(path, latin1) {
+        match fs::read_to_string(path) {
             Ok(content) => return Ok(content),
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => {}
@@ -826,15 +828,14 @@ impl HvscCollectionFilter {
 
     /// True when `path` belongs to one of the selected collections.
     pub fn matches(self, path: &str) -> bool {
-        let normalized = format!(
-            "/{}",
-            path.trim_start_matches('/')
-                .replace('\\', "/")
-                .to_ascii_uppercase()
-        );
-        (self.demos && normalized.contains("/DEMOS/"))
-            || (self.games && normalized.contains("/GAMES/"))
-            || (self.musicians && normalized.contains("/MUSICIANS/"))
+        let mut segments = path
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty());
+        segments.any(|seg| {
+            (self.demos && seg.eq_ignore_ascii_case("DEMOS"))
+                || (self.games && seg.eq_ignore_ascii_case("GAMES"))
+                || (self.musicians && seg.eq_ignore_ascii_case("MUSICIANS"))
+        })
     }
 }
 
@@ -879,9 +880,11 @@ fn build_hvsc_search_index(
     songlengths: Option<&SonglengthsDatabase>,
     stil: Option<&StilDatabase>,
 ) -> Vec<(String, String)> {
-    let mut index = Vec::new();
+    let cap = songlengths.map_or(0, |s| s.paths().len())
+        + stil.map_or(0, |s| s.entries.len() / 2);
+    let mut index = Vec::with_capacity(cap);
     // Paths already indexed, so STIL entries for them are not added twice.
-    let mut covered: HashSet<&str> = HashSet::new();
+    let mut covered: HashSet<&str> = HashSet::with_capacity(cap);
 
     if let Some(songlengths) = songlengths {
         for path in songlengths.paths() {
@@ -1307,9 +1310,16 @@ fn read_local_directory(base_path: &str, path: &str) -> io::Result<Vec<HvscEntry
 /// Sorts entries with directories first, then case-insensitive alphabetical for browsing.
 fn sort_entries(entries: &mut [HvscEntry]) {
     entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            if a.name.is_ascii() && b.name.is_ascii() {
+                a.name
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+            } else {
+                a.name.to_lowercase().cmp(&b.name.to_lowercase())
+            }
+        })
     });
 }
 
@@ -1319,7 +1329,9 @@ fn is_browsable(is_dir: bool, name: &str) -> bool {
     if is_dir {
         !name.eq_ignore_ascii_case("DOCUMENTS") && !name.eq_ignore_ascii_case("update")
     } else {
-        name.to_ascii_lowercase().ends_with(".sid")
+        Path::new(name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("sid"))
     }
 }
 
@@ -1337,10 +1349,16 @@ fn fetch_query_directory(base_url: &str, path: &str) -> io::Result<Vec<HvscEntry
 
 /// Reads a quoted HTML attribute from a listing row.
 fn attr_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let marker = format!("{key}=\"");
-    let (_, rest) = line.split_once(marker.as_str())?;
-    let (value, _) = rest.split_once('"')?;
-    Some(value)
+    let mut search_from = 0;
+    while let Some(pos) = line[search_from..].find(key) {
+        let after_key = search_from + pos + key.len();
+        if let Some(rest) = line[after_key..].strip_prefix("=\"") {
+            let (value, _) = rest.split_once('"')?;
+            return Some(value);
+        }
+        search_from = after_key;
+    }
+    None
 }
 
 /// Parses the SaNNiC-style `<li data-name="…" data-href="…">` listing.

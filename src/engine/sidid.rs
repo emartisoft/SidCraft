@@ -217,17 +217,20 @@ fn find_segment(data: &[u8], from: usize, segment: &[Token]) -> Option<usize> {
     if segment.is_empty() {
         return Some(from);
     }
-    if from >= data.len() {
+    if from >= data.len() || from + segment.len() > data.len() {
         return None;
     }
-    let anchor = match segment[0] {
-        Token::Byte(byte) => Some(byte),
-        _ => None,
-    };
+    let anchor = segment.iter().enumerate().find_map(|(offset, token)| {
+        if let Token::Byte(byte) = *token {
+            Some((offset, byte))
+        } else {
+            None
+        }
+    });
     let mut index = from;
     while index + segment.len() <= data.len() {
-        if let Some(byte) = anchor {
-            match data[index..]
+        if let Some((anchor_offset, byte)) = anchor {
+            match data[index + anchor_offset..]
                 .iter()
                 .position(|&candidate| candidate == byte)
             {

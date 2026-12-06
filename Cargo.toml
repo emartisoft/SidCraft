@@ -21,8 +21,6 @@ hound = "3"
 interprocess = "2.4"
 # GitHub release checks and in-app update downloads.
 serde_json = "1"
-# Blocking Hugging Face tree/resolve client used by the Kokoro model downloader.
-reqwest = { version = "0.12", features = ["blocking", "json"] }
 sha2 = "0.10"
 # Parsing CSDb's "Releases which use this SID" table.
 scraper = "0.29"

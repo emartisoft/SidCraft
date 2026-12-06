@@ -45,7 +45,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -925,7 +924,7 @@ pub struct SidcraftApp {
     seek_target: Duration,
     pub seeking: bool,
     pub current_source: Option<String>,
-    pub volume: Arc<Mutex<f32>>,
+    pub volume: Arc<AtomicU32>,
     pub muted: Arc<AtomicBool>,
     /// Gain applied to the final mix during the last two seconds of a long track.
     track_fade: Arc<AtomicU32>,
@@ -1364,7 +1363,7 @@ impl SidcraftApp {
         let sid_count = chip_models.len();
 
         let player_audio = Arc::clone(&player);
-        let volume_state = Arc::new(Mutex::new(1.0f32));
+        let volume_state = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let muted_state = Arc::new(AtomicBool::new(false));
         let track_fade = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let vol_handle = Arc::clone(&volume_state);
@@ -1409,7 +1408,7 @@ impl SidcraftApp {
             let vol = if muted_handle.load(Ordering::SeqCst) {
                 0.0
             } else {
-                *vol_handle.lock().unwrap_or_else(|e| e.into_inner()) * fade
+                f32::from_bits(vol_handle.load(Ordering::Relaxed)) * fade
             };
             if vol != 1.0 {
                 for sample in left[..frames].iter_mut() {
@@ -2350,9 +2349,7 @@ impl SidcraftApp {
                 }
                 player::PlayerCommand::SetVolume { level } => {
                     let clamped = level.clamp(0.0, 1.0);
-                    if let Ok(mut v) = self.volume.lock() {
-                        *v = clamped;
-                    }
+                    self.volume.store(clamped.to_bits(), Ordering::Relaxed);
                     if clamped > 0.0 {
                         self.muted.store(false, Ordering::SeqCst);
                     }
@@ -2416,39 +2413,67 @@ impl SidcraftApp {
         let vol = if self.muted.load(Ordering::Relaxed) {
             0.0
         } else {
-            self.volume.lock().map(|v| *v).unwrap_or(1.0)
+            f32::from_bits(self.volume.load(Ordering::Relaxed))
         };
-        let track_title = if !self.sid_file.name.is_empty() {
-            self.sid_file.name.clone()
+        let track_title: &str = if !self.sid_file.name.is_empty() {
+            &self.sid_file.name
         } else if let Some(entry) = self.playlist.entries.get(self.selected_playlist_idx) {
-            entry.display_name.clone()
+            &entry.display_name
         } else {
-            String::new()
+            ""
         };
-        let tracks = self
-            .playlist
-            .entries
-            .iter()
-            .map(|e| e.display_name.clone())
-            .collect();
-        let playlists = self
-            .playlist_files
-            .iter()
-            .map(|p| playlist::playlist_display_name(p))
-            .collect();
+        let playing = !self.paused;
+        let track_author = &self.sid_file.author;
+        let track_index = self.selected_playlist_idx;
+        let song_elapsed = self.song_elapsed;
+        let song_resumed_at = self.song_resumed_at;
+        let duration_secs = self.song_timeout.as_secs_f32();
+        let playlist_entries = &self.playlist.entries;
+        let playlist_files = &self.playlist_files;
+        let playlist_path = &self.playlist_path;
 
-        self.player_handle.update_snapshot(player::PlaybackSnapshot {
-            playing: !self.paused,
-            track_title,
-            track_author: self.sid_file.author.clone(),
-            track_index: self.selected_playlist_idx,
-            playlist: playlist::playlist_display_name(&self.playlist_path),
-            song_elapsed: self.song_elapsed,
-            song_resumed_at: self.song_resumed_at,
-            duration_secs: self.song_timeout.as_secs_f32(),
-            volume: vol,
-            tracks,
-            playlists,
+        self.player_handle.update_snapshot_with(|snap| {
+            snap.playing = playing;
+            if snap.track_title != track_title {
+                snap.track_title.clear();
+                snap.track_title.push_str(track_title);
+            }
+            if snap.track_author != *track_author {
+                snap.track_author.clear();
+                snap.track_author.push_str(track_author);
+            }
+            snap.track_index = track_index;
+            let playlist_name = playlist::playlist_display_name(playlist_path);
+            if snap.playlist != playlist_name {
+                snap.playlist = playlist_name;
+            }
+            snap.song_elapsed = song_elapsed;
+            snap.song_resumed_at = song_resumed_at;
+            snap.duration_secs = duration_secs;
+            snap.volume = vol;
+
+            if snap.tracks.len() != playlist_entries.len()
+                || snap
+                    .tracks
+                    .iter()
+                    .zip(playlist_entries)
+                    .any(|(a, b)| a != &b.display_name)
+            {
+                snap.tracks.clear();
+                snap.tracks
+                    .extend(playlist_entries.iter().map(|e| e.display_name.clone()));
+            }
+            if snap.playlists.len() != playlist_files.len()
+                || snap
+                    .playlists
+                    .iter()
+                    .zip(playlist_files)
+                    .any(|(a, b)| *a != playlist::playlist_display_name(b))
+            {
+                snap.playlists.clear();
+                snap.playlists
+                    .extend(playlist_files.iter().map(|p| playlist::playlist_display_name(p)));
+            }
         });
     }
 

@@ -132,14 +132,14 @@ async fn status_handler(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let snapshot = state.player.state_rx.borrow().clone();
+    let now_playing = state.player.state_rx.borrow().track_title.clone();
     let payload = StatusResponse {
         sample_rate: STREAM_SAMPLE_RATE,
         channels: STREAM_CHANNELS,
         format: "s16le",
         listeners: state.player.listeners.load(Ordering::Relaxed),
         uptime_secs: state.player.uptime_secs(),
-        now_playing: snapshot.track_title,
+        now_playing,
         voice_active: state.player.voice_active.load(Ordering::Relaxed),
     };
     Json(payload).into_response()

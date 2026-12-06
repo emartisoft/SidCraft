@@ -227,6 +227,8 @@ pub struct Player {
     pan_positions: Vec<PanPosition>,
     /// Panning hint read from the last loaded PSID v5 file.
     sid_pan_hint: Option<Vec<PanPosition>>,
+    /// Enables analysis/envelope/note capture for UI visualisers.
+    analysis_enabled: bool,
 }
 
 /// Optional construction parameters for [`Player::new_with_options`].
@@ -387,10 +389,16 @@ impl Player {
             pan_auto,
             pan_positions,
             sid_pan_hint,
+            analysis_enabled: true,
         };
         player.ensure_pan_len();
         player.apply_drive_mode(song);
         Ok(player)
+    }
+
+    /// Enables or disables UI analysis buffers (disabled during headless export).
+    pub fn set_analysis_enabled(&mut self, enabled: bool) {
+        self.analysis_enabled = enabled;
     }
 
     /// Fills the buffer with audio samples, advancing emulation accordingly.
@@ -424,16 +432,18 @@ impl Player {
                 .sum();
             *sample = mix_sample(sum, sid_count);
 
-            self.analysis_buffer[self.analysis_write_pos] = *sample;
-            self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
+            if self.analysis_enabled {
+                self.analysis_buffer[self.analysis_write_pos] = *sample;
+                self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
 
-            self.note_sample_counter += 1;
-            if self.note_sample_counter >= self.note_sample_divisor {
-                self.note_sample_counter = 0;
-                self.capture_notes();
+                self.note_sample_counter += 1;
+                if self.note_sample_counter >= self.note_sample_divisor {
+                    self.note_sample_counter = 0;
+                    self.capture_notes();
+                }
+
+                self.capture_envelope_history();
             }
-
-            self.capture_envelope_history();
         }
     }
 
@@ -451,6 +461,7 @@ impl Player {
         }
 
         let sid_count = self.cpu.memory.sids.len().max(1);
+        let scale = 1.0 / (32768.0 * sid_count as f32);
 
         for frame in 0..frames {
             self.cycle_accumulator += self.cycles_per_sample;
@@ -471,24 +482,26 @@ impl Player {
                     .copied()
                     .unwrap_or(PanPosition::Center)
                     .gains();
-                let output = f32::from(sid_chip.sid.output()) / 32768.0 / sid_count as f32;
+                let output = f32::from(sid_chip.sid.output()) * scale;
                 left_sample += output * gain_l;
                 right_sample += output * gain_r;
             }
             left[frame] = left_sample.clamp(-0.999_5, 0.999_5);
             right[frame] = right_sample.clamp(-0.999_5, 0.999_5);
 
-            let mono = (left[frame] + right[frame]) * 0.5;
-            self.analysis_buffer[self.analysis_write_pos] = mono;
-            self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
+            if self.analysis_enabled {
+                let mono = (left[frame] + right[frame]) * 0.5;
+                self.analysis_buffer[self.analysis_write_pos] = mono;
+                self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
 
-            self.note_sample_counter += 1;
-            if self.note_sample_counter >= self.note_sample_divisor {
-                self.note_sample_counter = 0;
-                self.capture_notes();
+                self.note_sample_counter += 1;
+                if self.note_sample_counter >= self.note_sample_divisor {
+                    self.note_sample_counter = 0;
+                    self.capture_notes();
+                }
+
+                self.capture_envelope_history();
             }
-
-            self.capture_envelope_history();
         }
     }
 
@@ -596,7 +609,21 @@ impl Player {
             self.force_irq_service();
             IRQ_ENTRY_CYCLES
         } else if at_sentinel {
-            1
+            if self.drive_mode == DriveMode::Frame {
+                let acc_cycles = (self.cycle_accumulator.floor() as u64).max(1);
+                if self.play_address == 0 {
+                    acc_cycles
+                } else {
+                    let until_play = u64::from(
+                        self.cycles_per_frame
+                            .saturating_sub(self.frame_cycle_count)
+                            .max(1),
+                    );
+                    acc_cycles.min(until_play)
+                }
+            } else {
+                1
+            }
         } else {
             // A malformed tune can drive mos6502 into an unimplemented opcode,
             // which panics. Letting that panic escape the audio callback would

@@ -24,7 +24,7 @@ use residfp::ChipModel;
 use crate::engine::dj::ModelDownloadProgress;
 use crate::engine::export::ExportFormat;
 use crate::engine::hvsc::HvscDownloadProgress;
-use crate::engine::player::{lock_player, try_lock_player};
+use crate::engine::player::try_lock_player;
 use crate::engine::playlist::playlist_display_name;
 use crate::engine::sid_file::SidFile;
 use crate::theme::{self, AccentColor, ThemeKind, ThemePreference, Tokens};
@@ -87,16 +87,20 @@ impl eframe::App for SidcraftApp {
         // `try_lock` matters while a seek is fast-forwarding in the background:
         // blocking here would freeze the whole UI.
         let viz_mode = self.viz_mode;
+        let show_meters_or_scopes =
+            self.mini_mode || self.right_open || self.view == View::Player;
         let mut player_error: Option<String> = None;
         let mut player_paused = false;
         if let Some(mut p) = try_lock_player(&self.player) {
             player_error = p.take_error();
             player_paused = p.is_paused();
-            p.copy_voice_levels_into(&mut self.voice_levels_buf);
-            self.vu_meter.update(&self.voice_levels_buf);
-            p.copy_voice_mutes_into(&mut self.voice_mutes);
-            p.copy_envelope_samples_into(&mut self.envelope_curves);
-            self.voice_scopes.update(&self.envelope_curves);
+            if show_meters_or_scopes {
+                p.copy_voice_levels_into(&mut self.voice_levels_buf);
+                self.vu_meter.update(&self.voice_levels_buf);
+                p.copy_voice_mutes_into(&mut self.voice_mutes);
+                p.copy_envelope_samples_into(&mut self.envelope_curves);
+                self.voice_scopes.update(&self.envelope_curves);
+            }
             match viz_mode {
                 VizMode::Spectrum | VizMode::Spectrogram | VizMode::Oscilloscope => {
                     p.copy_audio_samples_into(&mut self.audio_samples);
@@ -1263,9 +1267,11 @@ impl SidcraftApp {
                                 ) {
                                     let muted =
                                         self.voice_mutes.get(voice).copied().unwrap_or(false);
-                                    lock_player(&self.player).set_voice_muted(voice, !muted);
-                                    if let Some(slot) = self.voice_mutes.get_mut(voice) {
-                                        *slot = !muted;
+                                    if let Some(mut p) = try_lock_player(&self.player) {
+                                        p.set_voice_muted(voice, !muted);
+                                        if let Some(slot) = self.voice_mutes.get_mut(voice) {
+                                            *slot = !muted;
+                                        }
                                     }
                                 }
                             });
@@ -1801,16 +1807,15 @@ impl SidcraftApp {
                                     let frac = if muted {
                                         0.0
                                     } else {
-                                        *self
-                                            .volume
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
+                                        f32::from_bits(
+                                            self.volume.load(std::sync::atomic::Ordering::Relaxed),
+                                        )
                                     };
                                     if let Some(f) = volume_bar(ui, &t, frac, volume_width) {
-                                        *self
-                                            .volume
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner()) = f;
+                                        self.volume.store(
+                                            f.to_bits(),
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
                                         // Adjusting the slider always leaves mute.
                                         self.muted.store(
                                             false,
@@ -4560,24 +4565,30 @@ impl SidcraftApp {
                                 }
                             });
                             let mut speed = self.dj.speed();
-                            if ui
-                                .add(egui::Slider::new(&mut speed, 0.5..=2.0).text("Speech speed"))
-                                .changed()
-                            {
+                            let speed_resp = ui.add(
+                                egui::Slider::new(&mut speed, 0.5..=2.0).text("Speech speed"),
+                            );
+                            if speed_resp.changed() {
                                 self.dj.set_speed(speed);
                                 self.config.dj_speed = speed;
+                                if !speed_resp.dragged() {
+                                    self.config.save();
+                                }
+                            } else if speed_resp.drag_stopped() {
                                 self.config.save();
                             }
                             let mut volume = self.dj.music_volume();
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut volume, 0.0..=1.0)
-                                        .text("Music volume while speaking"),
-                                )
-                                .changed()
-                            {
+                            let vol_resp = ui.add(
+                                egui::Slider::new(&mut volume, 0.0..=1.0)
+                                    .text("Music volume while speaking"),
+                            );
+                            if vol_resp.changed() {
                                 self.dj.set_music_volume(volume);
                                 self.config.dj_music_volume = volume;
+                                if !vol_resp.dragged() {
+                                    self.config.save();
+                                }
+                            } else if vol_resp.drag_stopped() {
                                 self.config.save();
                             }
                             ui.label(
@@ -4645,11 +4656,11 @@ impl SidcraftApp {
             });
     }
 
-    fn track_title(&self) -> String {
+    fn track_title(&self) -> &str {
         if self.sid_file.name.is_empty() {
-            "No tune loaded".to_string()
+            "No tune loaded"
         } else {
-            self.sid_file.name.clone()
+            &self.sid_file.name
         }
     }
 

@@ -144,6 +144,14 @@ impl PlayerHandle {
         }
     }
 
+    /// Updates the live playback snapshot in place, avoiding allocations when
+    /// track/playlist lists have not changed.
+    pub fn update_snapshot_with(&self, f: impl FnOnce(&mut PlaybackSnapshot)) {
+        if let Ok(mut guard) = self.snapshot.lock() {
+            f(&mut guard);
+        }
+    }
+
     /// Drains pending remote commands for execution by `SidcraftApp`.
     pub fn drain_commands(&self) -> Vec<PlayerCommand> {
         let Ok(mut guard) = self.pending_cmds.lock() else {

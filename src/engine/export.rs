@@ -178,6 +178,7 @@ fn build_player(sid_file: &SidFile, settings: &ExportSettings) -> Result<Player,
     )
     .map_err(|e| e.to_string())
     .map(|mut p| {
+        p.set_analysis_enabled(false);
         if settings.ekv_filter {
             p.set_ekv_filter(true);
         }
@@ -216,31 +217,36 @@ fn fill_chunk(
 /// ffmpeg'i bulur: önce FFMPEG_PATH, sonra etkin PATH, sonra platforma özgü
 /// bilinen konumlar (Windows kayıt defteri / macOS ve Linux'ta yaygın dizinler).
 fn find_ffmpeg() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("FFMPEG_PATH") {
-        let p = PathBuf::from(p);
-        if p.is_file() {
-            return Some(p);
-        }
-    }
+    static CACHED: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Some(p) = std::env::var_os("FFMPEG_PATH") {
+                let p = PathBuf::from(p);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
 
-    let path_dirs = std::env::var_os("PATH")
-        .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
-        .unwrap_or_default();
-    if let Some(path) = find_ffmpeg_in_dirs(path_dirs) {
-        return Some(path);
-    }
+            let path_dirs = std::env::var_os("PATH")
+                .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+                .unwrap_or_default();
+            if let Some(path) = find_ffmpeg_in_dirs(path_dirs) {
+                return Some(path);
+            }
 
-    #[cfg(windows)]
-    if let Some(ffmpeg) = find_ffmpeg_in_dirs(windows_registry_path_dirs()) {
-        return Some(ffmpeg);
-    }
+            #[cfg(windows)]
+            if let Some(ffmpeg) = find_ffmpeg_in_dirs(windows_registry_path_dirs()) {
+                return Some(ffmpeg);
+            }
 
-    #[cfg(not(windows))]
-    if let Some(ffmpeg) = find_ffmpeg_in_dirs(unix_fallback_ffmpeg_dirs()) {
-        return Some(ffmpeg);
-    }
+            #[cfg(not(windows))]
+            if let Some(ffmpeg) = find_ffmpeg_in_dirs(unix_fallback_ffmpeg_dirs()) {
+                return Some(ffmpeg);
+            }
 
-    None
+            None
+        })
+        .clone()
 }
 
 /// Builds a `Command` that suppresses the transient console window when a
@@ -557,13 +563,15 @@ fn render_wav_raw(
             fade_out,
             settings.gain,
         );
+        let mut sample_writer = writer.get_i16_writer(chunk as u32);
         for &s in &buf[..chunk] {
             #[allow(clippy::cast_possible_truncation)]
             let sample = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
-            writer
-                .write_sample(sample)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            sample_writer.write_sample(sample);
         }
+        sample_writer
+            .flush()
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         rendered += chunk as u64;
         progress.rendered.store(rendered, Ordering::Relaxed);
     }

@@ -17,9 +17,7 @@
 //!    underneath the DJ.
 
 use any_tts::{ModelType, SynthesisRequest, TtsConfig, TtsModel, load_model};
-use reqwest::Url;
-use reqwest::blocking::Client;
-use serde_json::Value;
+use serde::Deserialize;
 use std::collections::hash_map::RandomState;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hasher};
@@ -264,7 +262,9 @@ fn pick(list: &'static [&'static str]) -> &'static str {
 }
 
 fn contains_tonight(s: &str) -> bool {
-    s.to_ascii_lowercase().contains("tonight")
+    s.as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"tonight"))
 }
 
 /// "Tonight" is only used in the local evening window (18:00..00:00).
@@ -956,45 +956,50 @@ pub fn format_download_bytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
+#[derive(Deserialize)]
+struct HfTreeEntry {
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+    size: Option<u64>,
+}
+
 /// Appends a repository path to one of the Hugging Face base URLs.
-fn model_url(base: &str, path: &str) -> Result<Url, String> {
-    let mut url = Url::parse(base).map_err(|error| format!("Invalid model URL: {error}"))?;
-    url.path_segments_mut()
-        .map_err(|_| "The model URL cannot contain path segments".to_string())?
-        .pop_if_empty()
-        .extend(path.split('/').filter(|segment| !segment.is_empty()));
+fn model_url(base: &str, path: &str) -> Result<String, String> {
+    if !base.starts_with("http://") && !base.starts_with("https://") {
+        return Err(format!("Invalid model URL: {base}"));
+    }
+    let mut url = base.trim_end_matches('/').to_string();
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        url.push('/');
+        url.push_str(segment);
+    }
     Ok(url)
 }
 
 /// Reads a Hugging Face tree listing as JSON.
-fn list_model_dir(client: &Client, subpath: &str) -> Result<Vec<Value>, String> {
+fn list_model_dir(agent: &ureq::Agent, subpath: &str) -> Result<Vec<HfTreeEntry>, String> {
     let url = model_url(MODEL_API_BASE, subpath)?;
-    let response = client
-        .get(url)
-        .send()
-        .map_err(|error| format!("Could not list {MODEL_REPO}: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("Hugging Face listing failed: {error}"))?;
-    response
-        .json::<Vec<Value>>()
+    let response = agent
+        .get(&url)
+        .call()
+        .map_err(|error| format!("Could not list {MODEL_REPO}: {error}"))?;
+    serde_json::from_reader(response.into_body().into_reader())
         .map_err(|error| format!("Could not parse the Hugging Face listing: {error}"))
 }
 
 /// Recursively collects every file of the model repository.
 fn collect_model_files(
-    client: &Client,
+    agent: &ureq::Agent,
     subpath: &str,
     files: &mut Vec<ModelFile>,
 ) -> Result<(), String> {
-    for item in list_model_dir(client, subpath)? {
-        let Some(path) = item.get("path").and_then(Value::as_str) else {
-            return Err("A Hugging Face listing entry has no path".to_string());
-        };
-        match item.get("type").and_then(Value::as_str) {
-            Some("directory") => collect_model_files(client, path, files)?,
-            Some("file") => files.push(ModelFile {
-                path: path.to_string(),
-                size: item.get("size").and_then(Value::as_u64),
+    for item in list_model_dir(agent, subpath)? {
+        match item.kind.as_str() {
+            "directory" => collect_model_files(agent, &item.path, files)?,
+            "file" => files.push(ModelFile {
+                path: item.path,
+                size: item.size,
             }),
             _ => {}
         }
@@ -1019,8 +1024,8 @@ fn safe_download_path(root: &Path, repo_path: &str) -> Result<PathBuf, String> {
 /// Returns `true` when an already complete local copy was skipped. Progress is
 /// reported at most once per percent (or per MB when the size is unknown).
 fn download_model_file(
-    client: &Client,
-    url: Url,
+    agent: &ureq::Agent,
+    url: &str,
     dest: &Path,
     expected_size: Option<u64>,
     mut report: impl FnMut(u64, Option<u64>),
@@ -1036,13 +1041,18 @@ fn download_model_file(
             .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     }
 
-    let mut response = client
+    let response = agent
         .get(url)
-        .send()
-        .map_err(|error| format!("Download request failed: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("Download failed: {error}"))?;
-    let total = expected_size.or_else(|| response.content_length());
+        .call()
+        .map_err(|error| format!("Download request failed: {error}"))?;
+    let total = expected_size.or_else(|| {
+        response
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+    });
+    let mut reader = response.into_body().into_reader();
     let tmp = PathBuf::from(format!("{}.part", dest.display()));
 
     let result = (|| -> Result<u64, String> {
@@ -1052,7 +1062,7 @@ fn download_model_file(
         let mut done = 0u64;
         let mut last_step: Option<u64> = None;
         loop {
-            let read = response
+            let read = reader
                 .read(&mut buffer)
                 .map_err(|error| format!("Could not read the download: {error}"))?;
             if read == 0 {
@@ -1134,13 +1144,14 @@ pub fn download_model_folder(
 ) -> Result<(), String> {
     validate_model_folder(dest)?;
 
-    let client = Client::builder()
-        .user_agent(concat!("SidCraft/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| format!("Could not create the download client: {error}"))?;
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .user_agent(concat!("SidCraft/", env!("CARGO_PKG_VERSION")))
+            .build(),
+    );
 
     let mut files = Vec::new();
-    collect_model_files(&client, "", &mut files)?;
+    collect_model_files(&agent, "", &mut files)?;
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let total_files = files.len();
     report(ModelDownloadProgress::Running {
@@ -1160,7 +1171,7 @@ pub fn download_model_folder(
             done_files: index,
             total_files,
             current_file: file.path.clone(),
-            current_url: url.to_string(),
+            current_url: url.clone(),
             failed,
             bytes_done: 0,
             bytes_total: file.size,
@@ -1168,12 +1179,12 @@ pub fn download_model_folder(
 
         let destination = safe_download_path(dest, &file.path)?;
         let path = file.path.clone();
-        let source = url.to_string();
+        let source = url.clone();
         let size = file.size;
         let mut last_step: Option<u64> = None;
         let result = download_model_file(
-            &client,
-            url,
+            &agent,
+            &url,
             &destination,
             file.size,
             |bytes_done, total| {
