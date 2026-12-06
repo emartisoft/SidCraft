@@ -235,8 +235,46 @@ fn random_u64() -> u64 {
 }
 
 /// Listeden rastgele bir eleman seçer.
+///
+/// "tonight" içeren ifadeler yalnızca yerel saat 18:00-00:00 arasındayken
+/// kullanılabilir; bu aralık dışında bu ifadeler aday havuzundan çıkarılır.
 fn pick(list: &'static [&'static str]) -> &'static str {
+    let allow_tonight = is_tonight_now();
+    let mut count = 0usize;
+    for &s in list {
+        if allow_tonight || !contains_tonight(s) {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return list[(random_u64() % list.len() as u64) as usize];
+    }
+    let mut pick_index = (random_u64() % count as u64) as usize;
+    for &s in list {
+        let eligible = allow_tonight || !contains_tonight(s);
+        if !eligible {
+            continue;
+        }
+        if pick_index == 0 {
+            return s;
+        }
+        pick_index -= 1;
+    }
     list[(random_u64() % list.len() as u64) as usize]
+}
+
+fn contains_tonight(s: &str) -> bool {
+    s.to_ascii_lowercase().contains("tonight")
+}
+
+/// "Tonight" is only used in the local evening window (18:00..00:00).
+fn is_tonight_now() -> bool {
+    use chrono::Timelike;
+    is_tonight_hour(chrono::Local::now().hour())
+}
+
+fn is_tonight_hour(hour: u32) -> bool {
+    (18..24).contains(&hour)
 }
 
 /// Metni en fazla `max` kelimeye indirir.
@@ -1228,6 +1266,23 @@ mod tests {
     #[test]
     fn header_whitespace_is_collapsed() {
         assert_eq!(clean_header("  Delta \t  tune\n"), "Delta tune");
+    }
+
+    #[test]
+    fn tonight_window_is_18_to_23() {
+        for hour in 0..18 {
+            assert!(!is_tonight_hour(hour), "hour {hour} should not be tonight");
+        }
+        for hour in 18..24 {
+            assert!(is_tonight_hour(hour), "hour {hour} should be tonight");
+        }
+    }
+
+    #[test]
+    fn tonight_phrases_are_detected() {
+        assert!(contains_tonight("On the speakers tonight, {title}."));
+        assert!(contains_tonight("We're keeping the eighties alive tonight."));
+        assert!(!contains_tonight("Coming up next, {title}."));
     }
 
     #[test]

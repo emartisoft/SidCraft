@@ -41,6 +41,8 @@ sevenz-rust2 = { version = "0.20", default-features = false, features = [
 # HTTP/WebSocket servers and async runtime for LAN audio streaming & remote control.
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+# Local time for time-aware DJ announcement text.
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tokio-stream = "0.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
