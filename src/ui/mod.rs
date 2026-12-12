@@ -24,7 +24,7 @@ use residfp::ChipModel;
 use crate::engine::dj::ModelDownloadProgress;
 use crate::engine::export::ExportFormat;
 use crate::engine::hvsc::HvscDownloadProgress;
-use crate::engine::player::try_lock_player;
+use crate::engine::player::{try_lock_player, Player};
 use crate::engine::playlist::playlist_display_name;
 use crate::engine::sid_file::SidFile;
 use crate::theme::{self, AccentColor, ThemeKind, ThemePreference, Tokens};
@@ -46,6 +46,15 @@ use widgets::*;
 const KOKORO_MODEL_URL: &str = "https://huggingface.co/hexgrad/Kokoro-82M";
 /// Upstream Kokoro project, linked from the DJ settings for more details.
 const KOKORO_PROJECT_URL: &str = "https://github.com/hexgrad/kokoro";
+
+fn copy_adsr_histories(
+    player: &Player,
+    envelope_curves: &mut Vec<Vec<f32>>,
+    envelope_states: &mut Vec<Vec<u8>>,
+) {
+    player.copy_envelope_samples_into(envelope_curves);
+    player.copy_envelope_states_into(envelope_states);
+}
 
 
 impl eframe::App for SidcraftApp {
@@ -124,7 +133,11 @@ impl eframe::App for SidcraftApp {
                         p.copy_filter_infos_into(&mut self.filter_infos);
                     }
                     VizMode::Adsr => {
-                        p.copy_envelope_states_into(&mut self.envelope_states);
+                        copy_adsr_histories(
+                            &p,
+                            &mut self.envelope_curves,
+                            &mut self.envelope_states,
+                        );
                     }
                     VizMode::Registers => {
                         self.registers_prev.clear();
@@ -4787,6 +4800,45 @@ fn qr_texture_for_url(
     let tex = ctx.load_texture(name, image, egui::TextureOptions::NEAREST);
     *cache = Some((url.to_string(), tex.clone()));
     Some(tex)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::player::{Player, SamplingMethod};
+
+    #[test]
+    fn adsr_copy_populates_level_and_stage_histories() {
+        let sid = SidFile {
+            magic: "PSID".to_string(),
+            version: 2,
+            data_offset: 0x76,
+            load_address: 0x0800,
+            init_address: 0x0800,
+            play_address: 0x0800,
+            songs: 1,
+            start_song: 1,
+            speed: 0,
+            name: "ADSR test".to_string(),
+            author: "SidCraft test".to_string(),
+            released: "2026".to_string(),
+            flags: 0,
+            data: vec![0x60],
+            md5: String::new(),
+            second_sid_address: None,
+            third_sid_address: None,
+        };
+        let player = Player::new(&sid, 1, 44_100, None, SamplingMethod::Fast).unwrap();
+        let mut envelope_curves = Vec::new();
+        let mut envelope_states = Vec::new();
+
+        copy_adsr_histories(&player, &mut envelope_curves, &mut envelope_states);
+
+        assert!(!envelope_curves.is_empty(), "ADSR levels were not copied");
+        assert_eq!(envelope_curves.len(), envelope_states.len());
+        assert!(envelope_curves.iter().all(|history| !history.is_empty()));
+        assert!(envelope_states.iter().all(|history| !history.is_empty()));
+    }
 }
 
 
