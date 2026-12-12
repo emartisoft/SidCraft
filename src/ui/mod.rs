@@ -194,6 +194,8 @@ impl eframe::App for SidcraftApp {
         // install the matching design tokens and egui style for this frame.
         let system_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark);
         let kind = self.theme_pref.resolve(system_dark, ThemeKind::Light);
+        // Publish the resolved kind to the remote control web UI.
+        self.theme_signal.set(kind == ThemeKind::Dark);
         let applied = Some((kind, self.accent));
         if self.applied_theme != applied {
             theme::apply(ctx, kind, self.accent);

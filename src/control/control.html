@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="__SIDECRAFT_THEME__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16,6 +16,38 @@
     --ok: #3ddc97;
     --warn: #ffb454;
     --err: #ff5c77;
+    --badge-bg: #222736;
+    --track-bg: #252b3b;
+    --btn-bg: #242a3a;
+    --btn-hover: #2d3549;
+    --input-bg: #12151e;
+    --track-hover: #222736;
+    --accent-soft: rgba(91, 140, 255, 0.16);
+    --accent-border: rgba(91, 140, 255, 0.45);
+    --warn-soft: rgba(255, 180, 84, 0.12);
+    --warn-border: rgba(255, 180, 84, 0.5);
+  }
+  :root[data-theme="light"] {
+    --bg: #f1f1f3;
+    --card: #ffffff;
+    --border: #dadade;
+    --text: #222226;
+    --muted: #5e5e66;
+    --accent: #1b63e0;
+    --accent-hover: #2b7ef0;
+    --ok: #2aa664;
+    --warn: #b8860b;
+    --err: #ce3b3b;
+    --badge-bg: #f0f0f3;
+    --track-bg: #e8e8eb;
+    --btn-bg: #f0f0f3;
+    --btn-hover: #e4e4e9;
+    --input-bg: #ffffff;
+    --track-hover: #e9e9f0;
+    --accent-soft: rgba(27, 99, 224, 0.16);
+    --accent-border: rgba(27, 99, 224, 0.45);
+    --warn-soft: rgba(184, 134, 11, 0.12);
+    --warn-border: rgba(184, 134, 11, 0.5);
   }
   * { box-sizing: border-box; }
   body {
@@ -62,7 +94,7 @@
   .badge {
     padding: 4px 10px;
     border-radius: 999px;
-    background: #222736;
+    background: var(--badge-bg);
     border: 1px solid var(--border);
     color: var(--muted);
     display: inline-flex;
@@ -78,8 +110,8 @@
   .dot.connected { background: var(--ok); }
   .badge.voice-active {
     color: var(--warn);
-    border-color: rgba(255, 180, 84, 0.5);
-    background: rgba(255, 180, 84, 0.12);
+    border-color: var(--warn-border);
+    background: var(--warn-soft);
   }
   .track-title {
     font-size: 1.25rem;
@@ -102,7 +134,7 @@
   .progress-bar {
     width: 100%;
     height: 10px;
-    background: #252b3b;
+    background: var(--track-bg);
     border-radius: 999px;
     overflow: hidden;
     cursor: pointer;
@@ -128,7 +160,7 @@
     flex-wrap: wrap;
   }
   button {
-    background: #242a3a;
+    background: var(--btn-bg);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 10px;
@@ -148,7 +180,7 @@
     fill: currentColor;
     display: block;
   }
-  button:hover { background: #2d3549; border-color: var(--accent); }
+  button:hover { background: var(--btn-hover); border-color: var(--accent); }
   button.primary {
     background: var(--accent);
     border-color: var(--accent);
@@ -174,7 +206,7 @@
     flex-wrap: wrap;
   }
   select, input[type="text"] {
-    background: #12151e;
+    background: var(--input-bg);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 8px;
@@ -206,11 +238,11 @@
     font-size: 0.92rem;
     border: 1px solid transparent;
   }
-  .track-item:hover { background: #222736; }
+  .track-item:hover { background: var(--track-hover); }
   .track-item.active {
-    background: rgba(91, 140, 255, 0.16);
-    border-color: rgba(91, 140, 255, 0.45);
-    color: #fff;
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--text);
     font-weight: 600;
   }
   .track-num { color: var(--muted); font-size: 0.8rem; min-width: 26px; font-variant-numeric: tabular-nums; }
@@ -298,6 +330,12 @@
   let reconnectTimer = null;
   let currentState = null;
 
+  // Apply the theme ("light" or "dark") to the page. The server also injects
+  // the current theme into the <html data-theme> attribute at load time.
+  function applyTheme(kind) {
+    document.documentElement.setAttribute("data-theme", kind === "light" ? "light" : "dark");
+  }
+
   const connDot = document.getElementById("connDot");
   const connText = document.getElementById("connText");
   const listenersCount = document.getElementById("listenersCount");
@@ -344,6 +382,10 @@
   const PAUSE_SVG = '<svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>';
 
   function renderState(s) {
+    // Live theme updates arrive with every state message.
+    if (typeof s.theme !== "undefined") {
+      applyTheme(s.theme);
+    }
     currentState = s;
     trackTitle.textContent = (s.track_title || "No track loaded").replace(/\.sid$/i, "");
     trackAuthor.textContent = s.track_author || "";

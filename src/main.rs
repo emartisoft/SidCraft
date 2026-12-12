@@ -1024,6 +1024,8 @@ pub struct SidcraftApp {
     /// User-chosen highlight hue, applied to every accent token.
     pub accent: theme::AccentColor,
     applied_theme: Option<(theme::ThemeKind, theme::AccentColor)>,
+    /// Shared theme flag for the remote control web UI.
+    pub theme_signal: control::ThemeSignal,
     /// Last title sent to the OS title bar, so it is only updated on change.
     window_title: String,
     /// Native handle used to apply OS-level mini-player opacity.
@@ -1237,6 +1239,7 @@ impl SidcraftApp {
         player_handle: player::PlayerHandle,
         stream_port: u16,
         control_port: u16,
+        theme_signal: control::ThemeSignal,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
         // Keep the full shell's title bar opaque on macOS. The viewport itself
@@ -1566,6 +1569,7 @@ impl SidcraftApp {
             },
             accent: theme::AccentColor::from_config(&config.accent_color),
             applied_theme: None,
+            theme_signal,
             window_title: "SidCraft".to_string(),
             #[cfg(not(target_arch = "wasm32"))]
             window_handle: None,
@@ -5528,6 +5532,18 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "linux")]
     select_linux_backend(config.prefer_wayland);
 
+    // Shared theme flag for the remote control web UI: the shell updates it
+    // whenever the resolved theme changes, and the control server reads it
+    // when serving the control page and its WebSocket state messages.
+    let theme_signal = control::ThemeSignal::new();
+    // Seed from the saved preference; the shell corrects it on the first
+    // frame (System follows the OS).
+    match config.theme.as_str() {
+        "light" => theme_signal.set(false),
+        "dark" => theme_signal.set(true),
+        _ => {}
+    }
+
     // On macOS the file from Finder arrives as an AppleEvent after launch;
     // the other platforms pass it on the command line.
     startup::install_open_handler();
@@ -5609,8 +5625,9 @@ fn main() -> eframe::Result<()> {
     {
         let ph = player_handle.clone();
         let cfg = Arc::clone(&server_config);
+        let theme = theme_signal.clone();
         rt.spawn(async move {
-            if let Err(e) = control::serve_control(control_listener, ph, cfg).await {
+            if let Err(e) = control::serve_control(control_listener, ph, cfg, theme).await {
                 tracing::error!("{e}");
             }
         });
@@ -5664,6 +5681,7 @@ fn main() -> eframe::Result<()> {
                 player_handle,
                 stream_port,
                 control_port,
+                theme_signal,
             )))
         }),
     );

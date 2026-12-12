@@ -20,12 +20,34 @@ use axum::routing::get;
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpListener;
 
 const CONTROL_HTML: &str = include_str!("control.html");
+
+/// Shared dark flag for the remote control web UI.
+/// The main window updates it whenever the resolved theme changes, so the
+/// control page follows the theme set in Settings.
+#[derive(Clone)]
+pub struct ThemeSignal(Arc<AtomicBool>);
+
+impl ThemeSignal {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Set the dark flag.
+    pub fn set(&self, dark: bool) {
+        self.0.store(dark, Ordering::Relaxed);
+    }
+
+    /// Read the dark flag.
+    pub fn is_dark(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
 
 /// Token bucket rate limit: max 20 commands per second per WebSocket client.
 const MAX_TOKENS: f64 = 20.0;
@@ -35,6 +57,7 @@ const REFILL_PER_SEC: f64 = 20.0;
 struct ControlState {
     player: PlayerHandle,
     config: Arc<ServerConfig>,
+    theme: ThemeSignal,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,8 +120,9 @@ pub async fn serve_control(
     listener: TcpListener,
     player: PlayerHandle,
     config: Arc<ServerConfig>,
+    theme: ThemeSignal,
 ) -> Result<(), String> {
-    let state = ControlState { player, config };
+    let state = ControlState { player, config, theme };
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/ws", get(ws_handler))
@@ -121,7 +145,11 @@ async fn index_handler(
         tracing::warn!(%peer, "Rejected control UI access: IP not in allowlist");
         return StatusCode::FORBIDDEN.into_response();
     }
-    Html(CONTROL_HTML).into_response()
+    // Inject the current theme into the embedded page so it matches the
+    // main window's theme setting.
+    let theme = if state.theme.is_dark() { "dark" } else { "light" };
+    let html = CONTROL_HTML.replace("__SIDECRAFT_THEME__", theme);
+    Html(html).into_response()
 }
 
 async fn status_handler(
@@ -170,17 +198,22 @@ async fn ws_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, peer, state.player))
+    ws.on_upgrade(move |socket| handle_ws_connection(socket, peer, state.player, state.theme))
 }
 
-async fn handle_ws_connection(mut socket: WebSocket, peer: SocketAddr, player: PlayerHandle) {
+async fn handle_ws_connection(
+    mut socket: WebSocket,
+    peer: SocketAddr,
+    player: PlayerHandle,
+    theme: ThemeSignal,
+) {
     tracing::info!(%peer, "Control WebSocket connected");
     let mut state_rx = player.state_rx.clone();
     let mut bucket = TokenBucket::new();
 
     // Send initial state immediately on connect.
     let initial = state_rx.borrow_and_update().clone();
-    if !send_state_json(&mut socket, &initial, peer).await {
+    if !send_state_json(&mut socket, &initial, &theme, peer).await {
         return;
     }
 
@@ -190,7 +223,7 @@ async fn handle_ws_connection(mut socket: WebSocket, peer: SocketAddr, player: P
                 match changed {
                     Ok(()) => {
                         let next = state_rx.borrow_and_update().clone();
-                        if !send_state_json(&mut socket, &next, peer).await {
+                        if !send_state_json(&mut socket, &next, &theme, peer).await {
                             break;
                         }
                     }
@@ -238,8 +271,30 @@ async fn handle_ws_connection(mut socket: WebSocket, peer: SocketAddr, player: P
     tracing::info!(%peer, "Control WebSocket disconnected");
 }
 
-async fn send_state_json(socket: &mut WebSocket, state: &PlayerState, peer: SocketAddr) -> bool {
-    match serde_json::to_string(state) {
+/// A `PlayerState` plus the theme the control page should use. The theme is
+/// flattened into the same JSON object so a single state message carries
+/// both.
+#[derive(Serialize)]
+struct ControlMessage {
+    #[serde(flatten)]
+    state: PlayerState,
+    theme: String,
+}
+
+fn control_message(state: &PlayerState, theme: &ThemeSignal) -> ControlMessage {
+    ControlMessage {
+        state: state.clone(),
+        theme: if theme.is_dark() { "dark" } else { "light" }.to_string(),
+    }
+}
+
+async fn send_state_json(
+    socket: &mut WebSocket,
+    state: &PlayerState,
+    theme: &ThemeSignal,
+    peer: SocketAddr,
+) -> bool {
+    match serde_json::to_string(&control_message(state, theme)) {
         Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
         Err(e) => {
             tracing::error!(%peer, error = %e, "Failed to serialize PlayerState");
@@ -259,5 +314,17 @@ mod tests {
             assert!(bucket.try_consume());
         }
         assert!(!bucket.try_consume());
+    }
+
+    #[test]
+    fn control_message_carries_the_theme_and_state() {
+        let state = PlayerState::default();
+        let theme = ThemeSignal::new();
+        theme.set(false);
+        let json = serde_json::to_string(&control_message(&state, &theme)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["playing"], false);
+        assert!(value.get("track_title").is_some());
     }
 }
