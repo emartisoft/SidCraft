@@ -893,6 +893,9 @@ pub struct SidcraftApp {
     voice_infos: Vec<VoiceInfo>,
     /// Current filter configuration per SID chip.
     filter_infos: Vec<FilterInfo>,
+    /// Cached log-spaced frequency grid for the Filter visualizer.
+    filter_curve_grid: Vec<(f32, f32)>,
+    filter_curve_grid_width: usize,
     /// Last written value of every SID register, for the register viewer.
     registers: Vec<[u8; 25]>,
     /// Previous frame's registers, used to highlight fresh writes.
@@ -1479,6 +1482,8 @@ impl SidcraftApp {
             note_history: Vec::new(),
             voice_infos: Vec::new(),
             filter_infos: Vec::new(),
+            filter_curve_grid: Vec::new(),
+            filter_curve_grid_width: 0,
             registers: Vec::new(),
             registers_prev: Vec::new(),
             envelope_states: Vec::new(),

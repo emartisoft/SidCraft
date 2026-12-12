@@ -446,7 +446,7 @@ impl SidcraftApp {
         }
     }
 
-    pub(super) fn paint_filter(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+    pub(super) fn paint_filter(&mut self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
         let inner = self.display_chrome(ui, t, rect, compact);
         let painter = ui.painter();
         let infos = &self.filter_infos;
@@ -504,13 +504,15 @@ impl SidcraftApp {
         }
 
         let steps = curve.width().max(2.0) as usize;
+        if self.filter_curve_grid_width != steps {
+            self.filter_curve_grid = build_filter_curve_grid(steps);
+            self.filter_curve_grid_width = steps;
+        }
         for (index, info) in infos.iter().enumerate() {
             let q = 0.7 + f32::from(info.resonance) * 0.55;
             let cutoff = info.cutoff_hz.clamp(f_min, f_max);
             let mut points = Vec::with_capacity(steps);
-            for s in 0..steps {
-                let frac = s as f32 / (steps - 1) as f32;
-                let freq = f_min * (f_max / f_min).powf(frac);
+            for &(frac, freq) in &self.filter_curve_grid {
                 let r = freq / cutoff;
                 let denom = ((1.0 - r * r).powi(2) + (r / q).powi(2))
                     .sqrt()
@@ -974,6 +976,21 @@ impl SidcraftApp {
 
 }
 
+fn build_filter_curve_grid(steps: usize) -> Vec<(f32, f32)> {
+    const F_MIN: f32 = 20.0;
+    const F_MAX: f32 = 20_000.0;
+
+    let steps = steps.max(2);
+    let denominator = (steps - 1) as f32;
+    (0..steps)
+        .map(|step| {
+            let fraction = step as f32 / denominator;
+            let frequency = F_MIN * (F_MAX / F_MIN).powf(fraction);
+            (fraction, frequency)
+        })
+        .collect()
+}
+
 /// C64 palette (Pepto approximations), used by the demo-effect visualisers.
 fn c64_palette() -> [Color32; 16] {
     [
@@ -1003,5 +1020,38 @@ fn hash_unit(seed: u32) -> f32 {
     value = value.wrapping_mul(2_246_822_519);
     value ^= value >> 13;
     (value & 0x00FF_FFFF) as f32 / 16_777_215.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_filter_curve_grid;
+
+    #[test]
+    fn filter_curve_grid_includes_logarithmic_endpoints() {
+        let grid = build_filter_curve_grid(2);
+
+        assert_eq!(grid.len(), 2);
+        assert_eq!(grid[0], (0.0, 20.0));
+        assert_eq!(grid[1], (1.0, 20_000.0));
+    }
+
+    #[test]
+    fn filter_curve_grid_uses_logarithmic_midpoint() {
+        let grid = build_filter_curve_grid(3);
+        let expected_midpoint = (20.0_f32 * 20_000.0).sqrt();
+
+        assert_eq!(grid.len(), 3);
+        assert!((grid[1].0 - 0.5).abs() < f32::EPSILON);
+        assert!((grid[1].1 - expected_midpoint).abs() < 0.01);
+    }
+
+    #[test]
+    fn filter_curve_grid_keeps_at_least_two_endpoints() {
+        let grid = build_filter_curve_grid(1);
+
+        assert_eq!(grid.len(), 2);
+        assert_eq!(grid[0].0, 0.0);
+        assert_eq!(grid[1].0, 1.0);
+    }
 }
 
