@@ -227,8 +227,10 @@ pub struct Player {
     pan_positions: Vec<PanPosition>,
     /// Panning hint read from the last loaded PSID v5 file.
     sid_pan_hint: Option<Vec<PanPosition>>,
-    /// Enables analysis/envelope/note capture for UI visualisers.
-    analysis_enabled: bool,
+    /// Enables capture of mixed samples, voice envelopes and piano-roll notes for UI visualisers.
+    capture_audio_samples: bool,
+    capture_envelopes: bool,
+    capture_notes: bool,
 }
 
 /// Optional construction parameters for [`Player::new_with_options`].
@@ -389,16 +391,27 @@ impl Player {
             pan_auto,
             pan_positions,
             sid_pan_hint,
-            analysis_enabled: true,
+            capture_audio_samples: true,
+            capture_envelopes: true,
+            capture_notes: true,
         };
         player.ensure_pan_len();
         player.apply_drive_mode(song);
         Ok(player)
     }
 
-    /// Enables or disables UI analysis buffers (disabled during headless export).
+    /// Enables or disables all UI analysis capture (audio, envelopes and notes).
+    /// Disabling capture keeps emulation running but skips visualiser-only work.
     pub fn set_analysis_enabled(&mut self, enabled: bool) {
-        self.analysis_enabled = enabled;
+        self.set_analysis_capture(enabled, enabled, enabled);
+    }
+
+    /// Selectively captures audio samples, envelope history and piano-roll notes.
+    /// Pass `false` for histories not currently displayed to avoid audio-thread work.
+    pub fn set_analysis_capture(&mut self, audio_samples: bool, envelopes: bool, notes: bool) {
+        self.capture_audio_samples = audio_samples;
+        self.capture_envelopes = envelopes;
+        self.capture_notes = notes;
     }
 
     /// Fills the buffer with audio samples, advancing emulation accordingly.
@@ -432,16 +445,20 @@ impl Player {
                 .sum();
             *sample = mix_sample(sum, sid_count);
 
-            if self.analysis_enabled {
+            if self.capture_audio_samples {
                 self.analysis_buffer[self.analysis_write_pos] = *sample;
                 self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
+            }
 
+            if self.capture_notes {
                 self.note_sample_counter += 1;
                 if self.note_sample_counter >= self.note_sample_divisor {
                     self.note_sample_counter = 0;
                     self.capture_notes();
                 }
+            }
 
+            if self.capture_envelopes {
                 self.capture_envelope_history();
             }
         }
@@ -489,17 +506,21 @@ impl Player {
             left[frame] = left_sample.clamp(-0.999_5, 0.999_5);
             right[frame] = right_sample.clamp(-0.999_5, 0.999_5);
 
-            if self.analysis_enabled {
+            if self.capture_audio_samples {
                 let mono = (left[frame] + right[frame]) * 0.5;
                 self.analysis_buffer[self.analysis_write_pos] = mono;
                 self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
+            }
 
+            if self.capture_notes {
                 self.note_sample_counter += 1;
                 if self.note_sample_counter >= self.note_sample_divisor {
                     self.note_sample_counter = 0;
                     self.capture_notes();
                 }
+            }
 
+            if self.capture_envelopes {
                 self.capture_envelope_history();
             }
         }
@@ -1969,5 +1990,35 @@ mod tests {
         // panicked once; otherwise every button silently stops responding.
         assert!(try_lock_player(&shared).is_some());
         assert!(lock_player(&shared).playback_error.is_none());
+    }
+
+    #[test]
+    fn disabled_analysis_does_not_update_visualizer_histories() {
+        let sid = frame_psid();
+        let mut player = Player::new(&sid, 1, 44_100, None, SamplingMethod::Fast).unwrap();
+        player.set_analysis_capture(false, false, false);
+        let mut left = [0.0; 1024];
+        let mut right = [0.0; 1024];
+
+        player.fill_buffer_stereo(&mut left, &mut right);
+
+        assert_eq!(player.analysis_write_pos, 0);
+        assert_eq!(player.envelope_write_pos, 0);
+        assert_eq!(player.note_write_pos, 0);
+    }
+
+    #[test]
+    fn analysis_capture_records_only_requested_history() {
+        let sid = frame_psid();
+        let mut player = Player::new(&sid, 1, 44_100, None, SamplingMethod::Fast).unwrap();
+        player.set_analysis_capture(true, false, false);
+        let mut left = [0.0; 1024];
+        let mut right = [0.0; 1024];
+
+        player.fill_buffer_stereo(&mut left, &mut right);
+
+        assert_eq!(player.analysis_write_pos, left.len());
+        assert_eq!(player.envelope_write_pos, 0);
+        assert_eq!(player.note_write_pos, 0);
     }
 }

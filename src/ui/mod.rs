@@ -87,45 +87,57 @@ impl eframe::App for SidcraftApp {
         // `try_lock` matters while a seek is fast-forwarding in the background:
         // blocking here would freeze the whole UI.
         let viz_mode = self.viz_mode;
-        let show_meters_or_scopes =
-            self.mini_mode || self.right_open || self.view == View::Player;
+        let viz_visible = self.mini_mode || self.view == View::Player;
+        let show_meters_or_scopes = self.mini_mode || self.right_open || self.view == View::Player;
+        let capture_audio = viz_visible
+            && matches!(
+                viz_mode,
+                VizMode::Spectrum | VizMode::Spectrogram | VizMode::Oscilloscope
+            );
+        let capture_envelopes = viz_visible && matches!(viz_mode, VizMode::Scope | VizMode::Adsr);
+        let capture_notes = viz_visible && viz_mode == VizMode::PianoRoll;
         let mut player_error: Option<String> = None;
         let mut player_paused = false;
         if let Some(mut p) = try_lock_player(&self.player) {
+            p.set_analysis_capture(capture_audio, capture_envelopes, capture_notes);
             player_error = p.take_error();
             player_paused = p.is_paused();
             if show_meters_or_scopes {
                 p.copy_voice_levels_into(&mut self.voice_levels_buf);
                 self.vu_meter.update(&self.voice_levels_buf);
                 p.copy_voice_mutes_into(&mut self.voice_mutes);
-                p.copy_envelope_samples_into(&mut self.envelope_curves);
-                self.voice_scopes.update(&self.envelope_curves);
+                if viz_visible && viz_mode == VizMode::Scope {
+                    p.copy_envelope_samples_into(&mut self.envelope_curves);
+                    self.voice_scopes.update(&self.envelope_curves);
+                }
             }
-            match viz_mode {
-                VizMode::Spectrum | VizMode::Spectrogram | VizMode::Oscilloscope => {
-                    p.copy_audio_samples_into(&mut self.audio_samples);
+            if viz_visible {
+                match viz_mode {
+                    VizMode::Spectrum | VizMode::Spectrogram | VizMode::Oscilloscope => {
+                        p.copy_audio_samples_into(&mut self.audio_samples);
+                    }
+                    VizMode::PianoRoll => {
+                        p.copy_note_history_into(&mut self.note_history);
+                    }
+                    VizMode::Filter => {
+                        p.copy_voice_infos_into(&mut self.voice_infos);
+                        p.copy_filter_infos_into(&mut self.filter_infos);
+                    }
+                    VizMode::Adsr => {
+                        p.copy_envelope_states_into(&mut self.envelope_states);
+                    }
+                    VizMode::Registers => {
+                        self.registers_prev.clear();
+                        self.registers_prev.extend_from_slice(&self.registers);
+                        p.copy_registers_into(&mut self.registers);
+                    }
+                    VizMode::Scope
+                    | VizMode::Vu
+                    | VizMode::RasterBars
+                    | VizMode::Plasma
+                    | VizMode::Starfield
+                    | VizMode::Checkerboard => {}
                 }
-                VizMode::PianoRoll => {
-                    p.copy_note_history_into(&mut self.note_history);
-                }
-                VizMode::Filter => {
-                    p.copy_voice_infos_into(&mut self.voice_infos);
-                    p.copy_filter_infos_into(&mut self.filter_infos);
-                }
-                VizMode::Adsr => {
-                    p.copy_envelope_states_into(&mut self.envelope_states);
-                }
-                VizMode::Registers => {
-                    self.registers_prev.clear();
-                    self.registers_prev.extend_from_slice(&self.registers);
-                    p.copy_registers_into(&mut self.registers);
-                }
-                VizMode::Scope
-                | VizMode::Vu
-                | VizMode::RasterBars
-                | VizMode::Plasma
-                | VizMode::Starfield
-                | VizMode::Checkerboard => {}
             }
         }
         if let Some(err) = player_error {
@@ -136,7 +148,6 @@ impl eframe::App for SidcraftApp {
         }
 
         // The FFT only runs while one of the spectrum views is actually visible.
-        let viz_visible = self.mini_mode || self.view == View::Player;
         if viz_visible && matches!(viz_mode, VizMode::Spectrum | VizMode::Spectrogram) {
             self.spectrum.update(&self.audio_samples, self.sample_rate);
             if viz_mode == VizMode::Spectrogram {
