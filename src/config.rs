@@ -177,8 +177,8 @@ impl ServerConfig {
 pub fn start_mdns(config: &ServerConfig) -> Option<mdns_sd::ServiceDaemon> {
     let daemon = match mdns_sd::ServiceDaemon::new() {
         Ok(d) => d,
-        Err(e) => {
-            tracing::warn!("Failed to start mDNS daemon: {e}");
+        Err(_e) => {
+            // tracing::warn!("Failed to start mDNS daemon: {_e}");
             return None;
         }
     };
@@ -195,16 +195,18 @@ pub fn start_mdns(config: &ServerConfig) -> Option<mdns_sd::ServiceDaemon> {
     ) {
         Ok(info) => {
             let info = info.enable_addr_auto();
-            if let Err(e) = daemon.register(info) {
-                tracing::warn!("Failed to register _sidradio._tcp mDNS service: {e}");
+            if let Err(_e) = daemon.register(info) {
+                // tracing::warn!("Failed to register _sidradio._tcp mDNS service: {_e}");
             } else {
-                tracing::info!(
-                    port = config.stream_addr.port(),
-                    "Registered mDNS service _sidradio._tcp.local."
-                );
+                // tracing::info!(
+                //     port = config.stream_addr.port(),
+                //     "Registered mDNS service _sidradio._tcp.local."
+                // );
             }
         }
-        Err(e) => tracing::warn!("Failed to build _sidradio._tcp ServiceInfo: {e}"),
+        Err(_e) => {
+            // tracing::warn!("Failed to build _sidradio._tcp ServiceInfo: {_e}");
+        }
     }
 
     match mdns_sd::ServiceInfo::new(
@@ -217,16 +219,18 @@ pub fn start_mdns(config: &ServerConfig) -> Option<mdns_sd::ServiceDaemon> {
     ) {
         Ok(info) => {
             let info = info.enable_addr_auto();
-            if let Err(e) = daemon.register(info) {
-                tracing::warn!("Failed to register _sidcontrol._tcp mDNS service: {e}");
+            if let Err(_e) = daemon.register(info) {
+                // tracing::warn!("Failed to register _sidcontrol._tcp mDNS service: {_e}");
             } else {
-                tracing::info!(
-                    port = config.control_addr.port(),
-                    "Registered mDNS service _sidcontrol._tcp.local."
-                );
+                // tracing::info!(
+                //     port = config.control_addr.port(),
+                //     "Registered mDNS service _sidcontrol._tcp.local."
+                // );
             }
         }
-        Err(e) => tracing::warn!("Failed to build _sidcontrol._tcp ServiceInfo: {e}"),
+        Err(_e) => {
+            // tracing::warn!("Failed to build _sidcontrol._tcp ServiceInfo: {_e}");
+        }
     }
 
     Some(daemon)

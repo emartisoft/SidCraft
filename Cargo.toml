@@ -46,7 +46,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 subtle = "2"
 ipnet = "2"
-tracing = "0.1"
+# tracing = "0.1"
 # tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mdns-sd = "0.13"
 qrcode = { version = "0.14", default-features = false }

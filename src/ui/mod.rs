@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod dialogs;
+mod history;
 mod icons;
 mod visualizers;
 mod widgets;
@@ -70,11 +71,11 @@ fn paint_stil_comment_marquee(
 ) {
     // Approximate monospaced character width for theme::mono(11.5).
     let char_w = 7.0;
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
+    let char_count = text.chars().count();
+    if char_count == 0 {
         return;
     }
-    let total_width = chars.len() as f32 * char_w;
+    let total_width = char_count as f32 * char_w;
     // Enter from the right edge, scroll past the left edge, then pause briefly
     // before the next pass.
     let gap = 80.0;
@@ -87,10 +88,14 @@ fn paint_stil_comment_marquee(
     let center_y = rect.center().y + bob;
     let clipped = painter.with_clip_rect(rect);
     let fade_w = 4.0 * char_w;
-    for (i, ch) in chars.iter().enumerate() {
+    let mut utf8_buf = [0u8; 4];
+    for (i, ch) in text.chars().enumerate() {
         let x = rect.right() - offset + (i as f32 * char_w);
-        if x + char_w <= rect.left() || x >= rect.right() {
+        if x + char_w <= rect.left() {
             continue;
+        }
+        if x >= rect.right() {
+            break;
         }
         // Fade out over 4 characters at the left edge and fade in over 4
         // characters at the right edge.
@@ -106,7 +111,7 @@ fn paint_stil_comment_marquee(
         clipped.text(
             pos2(x, center_y),
             Align2::LEFT_CENTER,
-            ch.to_string(),
+            ch.encode_utf8(&mut utf8_buf),
             theme::mono(11.5),
             color,
         );
@@ -247,6 +252,9 @@ impl eframe::App for SidcraftApp {
             })
         {
             self.viz_hub.reconfigure(clock, cycles_per_frame);
+            self.viz_hub
+                .pitch
+                .set_sid_addresses(&self.sid_file.sid_addresses());
         }
 
         // Feed the pitch graph and heat map from the emulation channel. When
@@ -260,6 +268,9 @@ impl eframe::App for SidcraftApp {
             {
                 self.viz_generation = generation;
                 self.viz_hub.reset_at(viz_cycle.unwrap_or(0));
+                self.viz_hub
+                    .pitch
+                    .set_sid_addresses(&self.sid_file.sid_addresses());
             }
             self.viz_hub.drain(&self.viz_rx);
             if let Some(cycle) = viz_cycle {
@@ -420,9 +431,11 @@ impl eframe::App for SidcraftApp {
             // ~40 FPS for smooth meters, scopes and elapsed time while playing.
             ctx.request_repaint_after(Duration::from_millis(25));
         } else if self.dj_announce_anim.is_animating()
-            || self.active_stil_info().is_some_and(|e| e.comment.is_some())
+            || (self.cached_stil_marquee_text.is_some()
+                && self.view == View::Player
+                && !self.mini_mode)
         {
-            // Keep the erase/type effect and STIL marquee smooth even while paused.
+            // Keep the erase/type effect and visible STIL marquee smooth even while paused.
             ctx.request_repaint_after(Duration::from_millis(25));
         } else if self.hvsc_loading
             || self.csdb_releases.as_ref().is_some_and(|dialog| dialog.loading)
@@ -2070,23 +2083,7 @@ impl SidcraftApp {
                                 // STIL comment for the active HVSC track, shown
                                 // under its own "STIL Comment" header as a 16 px
                                 // vertically bobbing scrolling marquee.
-                                let stil_comment = self.active_stil_info().and_then(|entry| {
-                                    let comment = entry
-                                        .comment
-                                        .as_deref()
-                                        .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
-                                        .filter(|c| !c.is_empty())?;
-                                    let title = entry
-                                        .title
-                                        .as_deref()
-                                        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-                                        .filter(|s| !s.is_empty());
-                                    Some(match title {
-                                        Some(title) => format!("{title}, {comment}"),
-                                        None => comment,
-                                    })
-                                });
-                                if let Some(comment) = stil_comment {
+                                if let Some(comment) = self.cached_stil_marquee_text.as_deref() {
                                     ui.add_space(8.0);
                                     ui.label(
                                         RichText::new("STIL Comment")
@@ -2101,7 +2098,7 @@ impl SidcraftApp {
                                     paint_stil_comment_marquee(
                                         &painter,
                                         marquee_rect,
-                                        &comment,
+                                        comment,
                                         self.stil_marquee_started_at.elapsed().as_secs_f32(),
                                         t.text_muted,
                                     );
@@ -2120,156 +2117,7 @@ impl SidcraftApp {
 
     /// Shared LCD chrome: dark panel, status strip and bottom ticker.
     /// Returns the content rectangle the visualisers draw in.
-    // ── history ─────────────────────────────────────────────────────────────
-
-    fn history_view(&mut self, ui: &mut egui::Ui) {
-        let t = Tokens::get(ui.ctx());
-        let entries = self.library.history.clone();
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::NONE
-                    .inner_margin(Margin {
-                        left: 28,
-                        right: 28,
-                        top: 24,
-                        bottom: 16,
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("History")
-                                    .font(theme::semibold(22.0))
-                                    .color(t.text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if !entries.is_empty()
-                                    && secondary_button(ui, &t, "Clear history").clicked()
-                                {
-                                    self.library.clear_history();
-                                    self.library.save_if_dirty();
-                                }
-                                if secondary_button(ui, &t, "Save rated playlist").clicked() {
-                                    self.sync_rated_playlist();
-                                }
-                            });
-                        });
-                        ui.label(
-                            RichText::new(
-                                "The last 100 tunes you played, newest first. Click a row to play \
-                                 it again; rate tunes with the stars.",
-                            )
-                            .font(theme::regular(12.0))
-                            .color(t.text_muted),
-                        );
-                        ui.add_space(14.0);
-
-                        if entries.is_empty() {
-                            ui.label(
-                                RichText::new("Nothing has been played yet.")
-                                    .font(theme::regular(12.0))
-                                    .color(t.text_faint),
-                            );
-                            return;
-                        }
-
-                        let mut play_index = None;
-                        let mut remove_index = None;
-                        for (index, entry) in entries.iter().enumerate() {
-                            let stars = self.library.stars(&entry.md5);
-                            let plays = self
-                                .library
-                                .rating(&entry.md5)
-                                .map_or(0, |rating| rating.plays);
-                            let row = egui::Frame::NONE
-                                .fill(t.card)
-                                .stroke(Stroke::new(1.0_f32, t.border))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    let row_width = ui.available_width();
-                                    let controls_reserve = 132.0;
-                                    let text_width = (row_width - controls_reserve).max(60.0);
-                                    ui.set_width(row_width);
-                                    ui.horizontal(|ui| {
-                                        ui.allocate_ui_with_layout(
-                                            vec2(text_width, 0.0),
-                                            Layout::top_down(Align::LEFT),
-                                            |ui| {
-                                                ui.set_max_width(text_width);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(entry.label())
-                                                            .font(theme::semibold(13.0))
-                                                            .color(t.text),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                let detail = format!(
-                                                    "{}  ·  subsong {}{}",
-                                                    entry.path,
-                                                    entry.subsong,
-                                                    if plays > 1 {
-                                                        format!("  ·  played {plays}×")
-                                                    } else {
-                                                        String::new()
-                                                    }
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(detail)
-                                                            .font(theme::regular(10.5))
-                                                            .color(t.text_faint),
-                                                    )
-                                                    .wrap(),
-                                                );
-                                            },
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if let Some(stars) = rating_stars(ui, &t, stars) {
-                                                self.library.set_rating(&entry.md5, stars);
-                                                self.library.save_if_dirty();
-                                            }
-                                            if icon_button(
-                                                ui,
-                                                &t,
-                                                "trash",
-                                                26.0,
-                                                false,
-                                                "Remove from history",
-                                            )
-                                            .clicked()
-                                            {
-                                                remove_index = Some(index);
-                                            }
-                                        });
-                                    });
-                                })
-                                .response;
-                            let row = row.interact(Sense::click());
-                            if row.clicked() {
-                                play_index = Some(index);
-                            }
-                            if row.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            ui.add_space(6.0);
-                        }
-
-                        if let Some(index) = remove_index
-                            && let Some(entry) = entries.get(index)
-                        {
-                            self.library.remove_history(&entry.md5, entry.subsong);
-                            self.library.save_if_dirty();
-                        }
-                        if let Some(index) = play_index {
-                            self.play_history_entry(index);
-                            self.view = View::Player;
-                        }
-                    });
-            });
-    }
+    // ── playlist ────────────────────────────────────────────────────────────
 
     fn playlist_view(&mut self, ui: &mut egui::Ui) {
         let t = Tokens::get(ui.ctx());
@@ -4917,7 +4765,7 @@ impl SidcraftApp {
 
 /// Five clickable stars. Returns the new rating when the user clicks one
 /// (clicking the current rating clears it). `0` means unrated.
-fn rating_stars(ui: &mut egui::Ui, t: &Tokens, stars: u8) -> Option<u8> {
+pub(super) fn rating_stars(ui: &mut egui::Ui, t: &Tokens, stars: u8) -> Option<u8> {
     let stars = stars.min(5);
     let mut chosen = None;
     ui.horizontal(|ui| {

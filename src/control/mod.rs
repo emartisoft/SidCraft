@@ -158,7 +158,7 @@ async fn index_handler(
     State(state): State<ControlState>,
 ) -> Response {
     if !state.config.is_ip_allowed(peer.ip()) {
-        tracing::warn!(%peer, "Rejected control UI access: IP not in allowlist");
+        // tracing::warn!(%peer, "Rejected control UI access: IP not in allowlist");
         return StatusCode::FORBIDDEN.into_response();
     }
     // Inject the current theme and accent into the embedded page so it
@@ -204,7 +204,7 @@ async fn ws_handler(
     ws: WebSocketUpgrade,
 ) -> Response {
     if !state.config.is_ip_allowed(peer.ip()) {
-        tracing::warn!(%peer, "Rejected WebSocket connection: IP not in allowlist");
+        // tracing::warn!(%peer, "Rejected WebSocket connection: IP not in allowlist");
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -217,7 +217,7 @@ async fn ws_handler(
     });
 
     if !state.config.verify_token(provided) {
-        tracing::warn!(%peer, "Rejected unauthorized WebSocket connection (missing or invalid token)");
+        // tracing::warn!(%peer, "Rejected unauthorized WebSocket connection (missing or invalid token)");
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
@@ -226,17 +226,17 @@ async fn ws_handler(
 
 async fn handle_ws_connection(
     mut socket: WebSocket,
-    peer: SocketAddr,
+    _peer: SocketAddr,
     player: PlayerHandle,
     theme: ThemeSignal,
 ) {
-    tracing::info!(%peer, "Control WebSocket connected");
+    // tracing::info!(%_peer, "Control WebSocket connected");
     let mut state_rx = player.state_rx.clone();
     let mut bucket = TokenBucket::new();
 
     // Send initial state immediately on connect.
     let initial = state_rx.borrow_and_update().clone();
-    if !send_state_json(&mut socket, &initial, &theme, peer).await {
+    if !send_state_json(&mut socket, &initial, &theme, _peer).await {
         return;
     }
 
@@ -246,7 +246,7 @@ async fn handle_ws_connection(
                 match changed {
                     Ok(()) => {
                         let next = state_rx.borrow_and_update().clone();
-                        if !send_state_json(&mut socket, &next, &theme, peer).await {
+                        if !send_state_json(&mut socket, &next, &theme, _peer).await {
                             break;
                         }
                     }
@@ -257,19 +257,19 @@ async fn handle_ws_connection(
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if !bucket.try_consume() {
-                            tracing::warn!(%peer, "Rate limit exceeded (>20 cmds/s); dropping command");
+                            // tracing::warn!(%_peer, "Rate limit exceeded (>20 cmds/s); dropping command");
                             continue;
                         }
                         match serde_json::from_str::<PlayerCommand>(&text) {
                             Ok(cmd) => {
-                                if let Err(e) = player.cmd_tx.send(cmd).await {
-                                    tracing::error!(%peer, "Failed to forward PlayerCommand: {e}");
+                                if let Err(_e) = player.cmd_tx.send(cmd).await {
+                                    // tracing::error!(%_peer, "Failed to forward PlayerCommand: {_e}");
                                     break;
                                 }
                             }
-                            Err(e) => {
-                                // Invalid JSON is logged without closing the connection.
-                                tracing::warn!(%peer, error = %e, payload = %text, "Ignoring invalid WebSocket command JSON");
+                            Err(_e) => {
+                                // Invalid JSON is ignored without closing the connection.
+                                // tracing::warn!(%_peer, error = %_e, payload = %text, "Ignoring invalid WebSocket command JSON");
                             }
                         }
                     }
@@ -282,8 +282,8 @@ async fn handle_ws_connection(
                         break;
                     }
                     Some(Ok(_)) => {}
-                    Some(Err(e)) => {
-                        tracing::debug!(%peer, error = %e, "WebSocket receive error");
+                    Some(Err(_e)) => {
+                        // tracing::debug!(%_peer, error = %_e, "WebSocket receive error");
                         break;
                     }
                 }
@@ -291,7 +291,7 @@ async fn handle_ws_connection(
         }
     }
 
-    tracing::info!(%peer, "Control WebSocket disconnected");
+    // tracing::info!(%_peer, "Control WebSocket disconnected");
 }
 
 /// A `PlayerState` plus the theme the control page should use. The theme is
@@ -317,12 +317,12 @@ async fn send_state_json(
     socket: &mut WebSocket,
     state: &PlayerState,
     theme: &ThemeSignal,
-    peer: SocketAddr,
+    _peer: SocketAddr,
 ) -> bool {
     match serde_json::to_string(&control_message(state, theme)) {
         Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
-        Err(e) => {
-            tracing::error!(%peer, error = %e, "Failed to serialize PlayerState");
+        Err(_e) => {
+            // tracing::error!(%_peer, error = %_e, "Failed to serialize PlayerState");
             false
         }
     }

@@ -45,21 +45,21 @@ struct TokenQuery {
 /// Drop guard that keeps the active listener count accurate even on abrupt disconnects.
 struct ListenerGuard {
     counter: Arc<AtomicUsize>,
-    peer: SocketAddr,
+    _peer: SocketAddr,
 }
 
 impl ListenerGuard {
-    fn new(counter: Arc<AtomicUsize>, peer: SocketAddr) -> Self {
-        let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::info!(%peer, listeners = count, "Audio stream listener connected");
-        Self { counter, peer }
+    fn new(counter: Arc<AtomicUsize>, _peer: SocketAddr) -> Self {
+        let _count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+        // tracing::info!(%_peer, listeners = _count, "Audio stream listener connected");
+        Self { counter, _peer }
     }
 }
 
 impl Drop for ListenerGuard {
     fn drop(&mut self) {
-        let count = self.counter.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
-        tracing::info!(peer = %self.peer, listeners = count, "Audio stream listener disconnected");
+        let _count = self.counter.fetch_sub(1, Ordering::Relaxed).saturating_sub(1);
+        // tracing::info!(peer = %self.peer, listeners = _count, "Audio stream listener disconnected");
     }
 }
 
@@ -102,7 +102,7 @@ fn check_auth(
     headers: &HeaderMap,
 ) -> Result<(), StatusCode> {
     if !config.is_ip_allowed(peer.ip()) {
-        tracing::warn!(%peer, "Rejected stream connection: IP not in allowlist");
+        // tracing::warn!(%peer, "Rejected stream connection: IP not in allowlist");
         return Err(StatusCode::FORBIDDEN);
     }
 
@@ -117,7 +117,7 @@ fn check_auth(
     if config.verify_token(provided) {
         Ok(())
     } else {
-        tracing::warn!(%peer, "Rejected unauthorized stream connection (missing or invalid token)");
+        // tracing::warn!(%peer, "Rejected unauthorized stream connection (missing or invalid token)");
         Err(StatusCode::UNAUTHORIZED)
     }
 }
@@ -172,12 +172,12 @@ fn build_audio_response(state: StreamState, peer: SocketAddr, with_wav_header: b
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!(
-                        %peer,
-                        skipped_blocks = skipped,
-                        "Slow audio stream client lagged"
-                    );
+                Err(broadcast::error::RecvError::Lagged(_skipped)) => {
+                    // tracing::warn!(
+                    //     %peer,
+                    //     skipped_blocks = _skipped,
+                    //     "Slow audio stream client lagged"
+                    // );
                     let now = Instant::now();
                     lag_timestamps.push_back(now);
                     while let Some(&front) = lag_timestamps.front() {
@@ -188,11 +188,11 @@ fn build_audio_response(state: StreamState, peer: SocketAddr, with_wav_header: b
                         }
                     }
                     if lag_timestamps.len() > MAX_LAG_EVENTS_IN_WINDOW {
-                        tracing::warn!(
-                            %peer,
-                            lag_events = lag_timestamps.len(),
-                            "Closing persistently slow audio stream client"
-                        );
+                        // tracing::warn!(
+                        //     %peer,
+                        //     lag_events = lag_timestamps.len(),
+                        //     "Closing persistently slow audio stream client"
+                        // );
                         break;
                     }
                 }

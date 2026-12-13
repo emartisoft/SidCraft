@@ -416,7 +416,7 @@ impl C64Memory {
         };
         let wanted = match self.watch {
             WatchMode::Off => false,
-            WatchMode::Sid => (0xD400..=0xD41C).contains(&addr),
+            WatchMode::Sid => self.sids.iter().any(|sid| sid.contains(addr)),
             WatchMode::All => true,
         };
         if wanted {

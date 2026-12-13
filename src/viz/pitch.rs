@@ -63,15 +63,19 @@ impl VoiceSample {
     }
 }
 
+pub const MAX_VOICES: usize = 9;
+
 /// SID register writes downsampled to video-frame resolution and kept in a ring
-/// buffer.
+/// buffer for up to three SID chips (9 voices).
 pub struct PitchTracker {
     clock: f64,
     cycles_per_frame: u64,
     next_frame_cycle: u64,
-    regs: [u8; 32],
+    sid_bases: [Option<u16>; 3],
+    sid_count: usize,
+    regs: [[u8; 32]; 3],
     capacity: usize,
-    pub frames: VecDeque<[VoiceSample; 3]>,
+    pub frames: VecDeque<[VoiceSample; MAX_VOICES]>,
 }
 
 impl PitchTracker {
@@ -80,10 +84,26 @@ impl PitchTracker {
             clock,
             cycles_per_frame: cycles_per_frame.max(1),
             next_frame_cycle: 0,
-            regs: [0; 32],
+            sid_bases: [Some(0xD400), None, None],
+            sid_count: 1,
+            regs: [[0; 32]; 3],
             capacity: capacity.max(2),
             frames: VecDeque::with_capacity(capacity.max(2)),
         }
+    }
+
+    /// Configures the base register addresses for 1SID, 2SID, or 3SID playback.
+    pub fn set_sid_addresses(&mut self, addrs: &[u16]) {
+        self.sid_bases = [
+            addrs.first().copied().or(Some(0xD400)),
+            addrs.get(1).copied(),
+            addrs.get(2).copied(),
+        ];
+        self.sid_count = addrs.len().clamp(1, 3);
+    }
+
+    pub const fn voice_count(&self) -> usize {
+        self.sid_count * 3
     }
 
     pub fn clock(&self) -> f64 {
@@ -100,7 +120,7 @@ impl PitchTracker {
 
     /// Clears history and starts frame sampling one video frame after `cycle`.
     pub fn reset_at(&mut self, cycle: u64) {
-        self.regs = [0; 32];
+        self.regs = [[0; 32]; 3];
         self.frames.clear();
         self.next_frame_cycle = cycle.saturating_add(self.cycles_per_frame);
     }
@@ -110,12 +130,16 @@ impl PitchTracker {
         self.advance_to(cycle);
     }
 
-    fn snapshot(&self) -> [VoiceSample; 3] {
+    fn snapshot(&self) -> [VoiceSample; MAX_VOICES] {
         std::array::from_fn(|v| {
-            let b = v * 7;
+            let chip = v / 3;
+            if chip >= self.sid_count {
+                return VoiceSample::default();
+            }
+            let b = (v % 3) * 7;
             VoiceSample {
-                freq: u16::from_le_bytes([self.regs[b], self.regs[b + 1]]),
-                ctrl: self.regs[b + 4],
+                freq: u16::from_le_bytes([self.regs[chip][b], self.regs[chip][b + 1]]),
+                ctrl: self.regs[chip][b + 4],
             }
         })
     }
@@ -155,39 +179,51 @@ impl MemoryObserver for PitchTracker {
     fn on_write(&mut self, ev: WriteEvent) {
         // Record every finished frame before applying the write that ends it.
         self.advance_to(ev.cycle);
-        if (0xD400..=0xD41C).contains(&ev.addr) {
-            self.regs[(ev.addr - 0xD400) as usize] = ev.value;
+        for chip in 0..self.sid_count {
+            if let Some(base) = self.sid_bases[chip]
+                && ev.addr >= base
+                && ev.addr <= base.saturating_add(0x1C)
+            {
+                self.regs[chip][(ev.addr - base) as usize] = ev.value;
+            }
         }
     }
 }
 
-pub const VOICE_COLORS: [Color32; 3] = [
-    Color32::from_rgb(255, 110, 110),
-    Color32::from_rgb(110, 200, 255),
-    Color32::from_rgb(140, 255, 140),
+pub const VOICE_COLORS: [Color32; MAX_VOICES] = [
+    Color32::from_rgb(255, 110, 110), // SID 1 V1
+    Color32::from_rgb(110, 200, 255), // SID 1 V2
+    Color32::from_rgb(140, 255, 140), // SID 1 V3
+    Color32::from_rgb(255, 185, 90),  // SID 2 V4
+    Color32::from_rgb(200, 140, 255), // SID 2 V5
+    Color32::from_rgb(95, 240, 220),  // SID 2 V6
+    Color32::from_rgb(255, 235, 100), // SID 3 V7
+    Color32::from_rgb(255, 130, 200), // SID 3 V8
+    Color32::from_rgb(180, 255, 110), // SID 3 V9
 ];
 
 pub struct PitchView {
     pub window_secs: f32,
-    pub show: [bool; 3],
+    pub show: [bool; MAX_VOICES],
 }
 
 impl Default for PitchView {
     fn default() -> Self {
         Self {
             window_secs: 1.0,
-            show: [true; 3],
+            show: [true; MAX_VOICES],
         }
     }
 }
 
 /// MIDI range covering the shown frames' pitched samples, padded by two
 /// semitones and forced to at least a 12-semitone span.
-fn visible_range(tracker: &PitchTracker, show: &[bool; 3], start: usize) -> (f64, f64) {
+fn visible_range(tracker: &PitchTracker, show: &[bool; MAX_VOICES], start: usize) -> (f64, f64) {
+    let voices = tracker.voice_count();
     let mut mn = f64::MAX;
     let mut mx = f64::MIN;
     for frame in tracker.frames.iter().skip(start) {
-        for (v, sample) in frame.iter().enumerate() {
+        for (v, sample) in frame[..voices].iter().enumerate() {
             if show[v] && sample.has_pitch() {
                 let m = tracker.midi_of(sample);
                 mn = mn.min(m);
@@ -211,6 +247,7 @@ fn visible_range(tracker: &PitchTracker, show: &[bool; 3], start: usize) -> (f64
 impl PitchView {
     /// Control row shown above the graph in the full player view.
     pub fn controls(&mut self, ui: &mut egui::Ui) {
+        self.show = [true; MAX_VOICES];
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             crate::theme::slider(
@@ -219,9 +256,6 @@ impl PitchView {
                     .text("second")
                     .max_decimals(1),
             );
-            for (v, show) in self.show.iter_mut().enumerate() {
-                ui.checkbox(show, format!("V{}", v + 1));
-            }
         });
     }
 
@@ -275,7 +309,8 @@ impl PitchView {
         // Voice lines. A horizontal segment is drawn for every gated frame,
         // so arpeggios look stepped. Vertical connectors appear only for
         // small pitch moves (vibrato, slides), never for a note change.
-        for v in 0..3 {
+        let voices = tracker.voice_count();
+        for v in 0..voices {
             if !self.show[v] {
                 continue;
             }
@@ -326,7 +361,7 @@ impl PitchView {
             );
 
             let mut text = String::new();
-            for v in 0..3 {
+            for v in 0..voices {
                 let sample = tracker.frames[idx][v];
                 if !self.show[v] {
                     continue;
@@ -421,5 +456,51 @@ mod tests {
         t.reset_at(0);
         t.tick(PAL_CYCLES_PER_FRAME * 100_000);
         assert!(t.frames.is_empty());
+    }
+
+    #[test]
+    fn tracks_2sid_and_3sid_voices() {
+        let mut t = PitchTracker::new(PAL_CLOCK, PAL_CYCLES_PER_FRAME, 100);
+        t.set_sid_addresses(&[0xD400, 0xD420, 0xDE00]);
+        assert_eq!(t.voice_count(), 9);
+        t.reset_at(0);
+        // SID 2 voice 1 ($D420/$D421, ctrl $D424) -> global voice index 3
+        t.on_write(WriteEvent {
+            cycle: 10,
+            addr: 0xD420,
+            value: 0x45,
+        });
+        t.on_write(WriteEvent {
+            cycle: 11,
+            addr: 0xD421,
+            value: 0x1D,
+        });
+        t.on_write(WriteEvent {
+            cycle: 12,
+            addr: 0xD424,
+            value: 0x11,
+        });
+        // SID 3 voice 2 ($DE07/$DE08, ctrl $DE0B) -> global voice index 7
+        t.on_write(WriteEvent {
+            cycle: 13,
+            addr: 0xDE07,
+            value: 0x80,
+        });
+        t.on_write(WriteEvent {
+            cycle: 14,
+            addr: 0xDE08,
+            value: 0x20,
+        });
+        t.on_write(WriteEvent {
+            cycle: 15,
+            addr: 0xDE0B,
+            value: 0x21,
+        });
+        t.tick(PAL_CYCLES_PER_FRAME * 2);
+        let last = t.frames.back().expect("frame recorded");
+        assert_eq!(last[3].freq, 0x1D45);
+        assert!(last[3].gate());
+        assert_eq!(last[7].freq, 0x2080);
+        assert!(last[7].has_pitch());
     }
 }

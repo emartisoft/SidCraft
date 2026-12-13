@@ -122,10 +122,12 @@ impl HeatMap {
         }
     }
 
-    fn decay_all(&mut self) {
-        let decay = self.decay;
+    fn decay_by(&mut self, amount: u8) {
+        if amount == 0 {
+            return;
+        }
         for value in &mut self.intensity {
-            *value = value.saturating_sub(decay);
+            *value = value.saturating_sub(amount);
         }
     }
 
@@ -135,14 +137,17 @@ impl HeatMap {
         }
         let frames = (cycle - self.next_tick) / self.cycles_per_frame + 1;
         if frames > MAX_CATCHUP_FRAMES {
-            self.decay_all();
+            self.decay_by(self.decay);
             self.next_tick = cycle.saturating_add(self.cycles_per_frame);
             return;
         }
-        for _ in 0..frames {
-            self.decay_all();
-            self.next_tick = self.next_tick.saturating_add(self.cycles_per_frame);
-        }
+        let total_decay = u16::from(self.decay)
+            .saturating_mul(frames.min(255) as u16)
+            .min(255) as u8;
+        self.decay_by(total_decay);
+        self.next_tick = self
+            .next_tick
+            .saturating_add(frames.saturating_mul(self.cycles_per_frame));
     }
 
     /// Applies pending decay without a write, e.g. while the tune is silent.

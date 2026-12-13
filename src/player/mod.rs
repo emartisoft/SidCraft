@@ -193,7 +193,7 @@ impl PlayerCore {
                             self.publish_state();
                         }
                         None => {
-                            tracing::info!("Player command channel closed; stopping player loop");
+                            // tracing::info!("Player command channel closed; stopping player loop");
                             break;
                         }
                     }
@@ -208,9 +208,8 @@ impl PlayerCore {
     fn enqueue_command(&self, cmd: PlayerCommand) {
         if let Ok(mut guard) = self.pending_cmds.lock() {
             guard.push_back(cmd);
-        } else {
-            tracing::error!("Failed to lock pending_cmds queue");
         }
+        // else { tracing::error!("Failed to lock pending_cmds queue"); }
         if let Ok(ctx_guard) = self.egui_ctx.lock() {
             if let Some(ctx) = ctx_guard.as_ref() {
                 ctx.request_repaint();
@@ -222,7 +221,7 @@ impl PlayerCore {
         let snap = match self.snapshot.lock() {
             Ok(g) => g.clone(),
             Err(e) => {
-                tracing::warn!("Playback snapshot mutex poisoned: {e}");
+                // tracing::warn!("Playback snapshot mutex poisoned: {e}");
                 e.into_inner().clone()
             }
         };

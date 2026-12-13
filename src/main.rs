@@ -1065,6 +1065,9 @@ pub struct SidcraftApp {
     pub dj_announce_anim: DjAnnounceAnimation,
     /// Timestamp when the current track's STIL comment marquee started.
     pub stil_marquee_started_at: Instant,
+    /// Pre-formatted STIL marquee text (`"title, comment"` or `"comment"`),
+    /// refreshed only when the track or STIL database changes.
+    pub cached_stil_marquee_text: Option<String>,
     pub left_open: bool,
     pub right_open: bool,
     /// Frameless compact player; the shell is hidden while it is active.
@@ -1621,6 +1624,7 @@ impl SidcraftApp {
             player_card_height: 520.0,
             dj_announce_anim: DjAnnounceAnimation::default(),
             stil_marquee_started_at: Instant::now(),
+            cached_stil_marquee_text: None,
             left_open: config.left_panel,
             right_open: config.right_panel,
             mini_mode: false,
@@ -1928,6 +1932,7 @@ impl SidcraftApp {
         self.hvsc_search_results.clear();
         self.hvsc_search_selected = 0;
         self.hvsc_browser.load_stil();
+        self.refresh_stil_marquee_text();
 
         self.sync_favourite_playlist();
         self.config.save();
@@ -2122,6 +2127,10 @@ impl SidcraftApp {
                 self.envelope_curves.clear();
                 self.set_status(format!("Playing: {}", sid.name));
                 self.sid_file = sid;
+                self.viz_hub
+                    .pitch
+                    .set_sid_addresses(&self.sid_file.sid_addresses());
+                self.refresh_stil_marquee_text();
                 // Identify the playroutine from the payload the first time a
                 // tune is loaded; the signature table is static.
                 if self.sidid.is_none() {
@@ -2421,7 +2430,8 @@ impl SidcraftApp {
                     {
                         self.switch_playlist(path);
                     } else {
-                        tracing::warn!(playlist = %name, "Requested playlist not found");
+                        // tracing::warn!(playlist = %name, "Requested playlist not found");
+                        let _ = name;
                     }
                 }
                 player::PlayerCommand::PlayIndex { index } => {
@@ -3988,6 +3998,26 @@ impl SidcraftApp {
     pub fn active_stil_info(&self) -> Option<&StilEntry> {
         let path = self.active_sid_hvsc_path()?;
         self.hvsc_browser.stil.as_ref()?.get(&path)
+    }
+
+    /// Rebuilds the cached single-line STIL marquee string for the active track.
+    pub fn refresh_stil_marquee_text(&mut self) {
+        self.cached_stil_marquee_text = self.active_stil_info().and_then(|entry| {
+            let comment = entry
+                .comment
+                .as_deref()
+                .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|c| !c.is_empty())?;
+            let title = entry
+                .title
+                .as_deref()
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty());
+            Some(match title {
+                Some(title) => format!("{title}, {comment}"),
+                None => comment,
+            })
+        });
     }
 
     /// Sets the star rating for the loaded tune (0 clears it).
@@ -5626,9 +5656,9 @@ fn main() -> eframe::Result<()> {
         Ok::<_, String>((s, c))
     }) {
         Ok(listeners) => listeners,
-        Err(e) => {
-            tracing::error!("{e}");
-            // eprintln!("{e}");
+        Err(_e) => {
+            // tracing::error!("{_e}");
+            // eprintln!("{_e}");
             std::process::exit(1);
         }
     };
@@ -5659,8 +5689,8 @@ fn main() -> eframe::Result<()> {
         let bcast = audio_broadcast.clone();
         let cfg = Arc::clone(&server_config);
         rt.spawn(async move {
-            if let Err(e) = stream::serve_stream(stream_listener, bcast, cfg).await {
-                tracing::error!("{e}");
+            if let Err(_e) = stream::serve_stream(stream_listener, bcast, cfg).await {
+                // tracing::error!("{_e}");
             }
         });
     }
@@ -5670,8 +5700,8 @@ fn main() -> eframe::Result<()> {
         let cfg = Arc::clone(&server_config);
         let theme = theme_signal.clone();
         rt.spawn(async move {
-            if let Err(e) = control::serve_control(control_listener, ph, cfg, theme).await {
-                tracing::error!("{e}");
+            if let Err(_e) = control::serve_control(control_listener, ph, cfg, theme).await {
+                // tracing::error!("{_e}");
             }
         });
     }
