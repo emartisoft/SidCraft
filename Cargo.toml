@@ -1,6 +1,6 @@
 [package]
 name = "sidcraft"
-version = "0.5.1"
+version = "0.5.9"
 edition = "2024"
 license = "GPL-3.0-only"
 build = "build.rs"
@@ -47,7 +47,7 @@ clap = { version = "4", features = ["derive"] }
 subtle = "2"
 ipnet = "2"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mdns-sd = "0.13"
 qrcode = { version = "0.14", default-features = false }
 # Windowing types for the OS media-key translation layer.

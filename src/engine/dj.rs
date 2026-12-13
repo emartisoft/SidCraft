@@ -1207,7 +1207,7 @@ pub fn download_model_folder(
             },
         );
 
-        if let Err(error) = result {
+        if let Err(_error) = result {
             failed += 1;
             report(ModelDownloadProgress::Running {
                 done_files: index + 1,
@@ -1218,7 +1218,7 @@ pub fn download_model_folder(
                 bytes_done: 0,
                 bytes_total: size,
             });
-            eprintln!("Kokoro download failed for {}: {error}", file.path);
+            // eprintln!("Kokoro download failed for {}: {_error}", file.path);
         } else {
             report(ModelDownloadProgress::Running {
                 done_files: index + 1,

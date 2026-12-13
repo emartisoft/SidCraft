@@ -56,6 +56,63 @@ fn copy_adsr_histories(
     player.copy_envelope_states_into(envelope_states);
 }
 
+/// Paints a C64-style scrolling marquee for the STIL comment: the whole text
+/// scrolls right-to-left at a readable constant speed (new characters enter
+/// from the right edge and old ones scroll off the left), bobs vertically
+/// within a 16 px tall strip, and fades out characters as they reach the left
+/// edge.
+fn paint_stil_comment_marquee(
+    painter: &egui::Painter,
+    rect: Rect,
+    text: &str,
+    time: f32,
+    text_color: Color32,
+) {
+    // Approximate monospaced character width for theme::mono(11.5).
+    let char_w = 7.0;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    let total_width = chars.len() as f32 * char_w;
+    // Enter from the right edge, scroll past the left edge, then pause briefly
+    // before the next pass.
+    let gap = 80.0;
+    let loop_width = rect.width() + total_width + gap;
+    // Constant readable speed (~45 px/s, ~6.4 chars/s) regardless of length.
+    let speed = 45.0;
+    let offset = (time * speed) % loop_width.max(1.0);
+    // Vertical bob within the 16px strip.
+    let bob = (2.0 * std::f32::consts::PI * time * 1.5).sin() * 2.0;
+    let center_y = rect.center().y + bob;
+    let clipped = painter.with_clip_rect(rect);
+    let fade_w = 4.0 * char_w;
+    for (i, ch) in chars.iter().enumerate() {
+        let x = rect.right() - offset + (i as f32 * char_w);
+        if x + char_w <= rect.left() || x >= rect.right() {
+            continue;
+        }
+        // Fade out over 4 characters at the left edge and fade in over 4
+        // characters at the right edge.
+        let left_alpha = ((x - rect.left()) / fade_w).clamp(0.0, 1.0);
+        let right_alpha = ((rect.right() - x) / fade_w).clamp(0.0, 1.0);
+        let alpha = left_alpha.min(right_alpha);
+        let color = Color32::from_rgba_unmultiplied(
+            text_color.r(),
+            text_color.g(),
+            text_color.b(),
+            ((text_color.a() as f32) * alpha).round() as u8,
+        );
+        clipped.text(
+            pos2(x, center_y),
+            Align2::LEFT_CENTER,
+            ch.to_string(),
+            theme::mono(11.5),
+            color,
+        );
+    }
+}
+
 
 impl eframe::App for SidcraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -362,8 +419,10 @@ impl eframe::App for SidcraftApp {
         } else if (!self.paused && self.sid_file.name.is_empty() == false) || self.seeking {
             // ~40 FPS for smooth meters, scopes and elapsed time while playing.
             ctx.request_repaint_after(Duration::from_millis(25));
-        } else if self.dj_announce_anim.is_animating() {
-            // Keep the erase/type effect smooth even while the player is paused.
+        } else if self.dj_announce_anim.is_animating()
+            || self.active_stil_info().is_some_and(|e| e.comment.is_some())
+        {
+            // Keep the erase/type effect and STIL marquee smooth even while paused.
             ctx.request_repaint_after(Duration::from_millis(25));
         } else if self.hvsc_loading
             || self.csdb_releases.as_ref().is_some_and(|dialog| dialog.loading)
@@ -1981,11 +2040,8 @@ impl SidcraftApp {
                                     }
                                 });
 
-                                // The last sentence Kokoro rendered is shown only
-                                // when announcements are on and a model folder is
-                                // selected, matching the Settings state. Changing
-                                // the sentence erases the old one backwards and
-                                // types the new one forwards.
+                                // Last Kokoro rendered announcement, erasing the old
+                                // one backwards and typing the new one forwards.
                                 let announce_text = self.dj.last_announce().map(str::to_string);
                                 if self.dj.enabled()
                                     && self.dj.model_path().is_some()
@@ -2009,6 +2065,46 @@ impl SidcraftApp {
                                     );
                                 } else {
                                     self.dj_announce_anim.reset();
+                                }
+
+                                // STIL comment for the active HVSC track, shown
+                                // under its own "STIL Comment" header as a 16 px
+                                // vertically bobbing scrolling marquee.
+                                let stil_comment = self.active_stil_info().and_then(|entry| {
+                                    let comment = entry
+                                        .comment
+                                        .as_deref()
+                                        .map(|c| c.split_whitespace().collect::<Vec<_>>().join(" "))
+                                        .filter(|c| !c.is_empty())?;
+                                    let title = entry
+                                        .title
+                                        .as_deref()
+                                        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                                        .filter(|s| !s.is_empty());
+                                    Some(match title {
+                                        Some(title) => format!("{title}, {comment}"),
+                                        None => comment,
+                                    })
+                                });
+                                if let Some(comment) = stil_comment {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new("STIL Comment")
+                                            .font(theme::semibold(10.5))
+                                            .color(t.text_faint),
+                                    );
+                                    let (marquee_rect, _resp) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 16.0),
+                                        Sense::hover(),
+                                    );
+                                    let painter = ui.painter();
+                                    paint_stil_comment_marquee(
+                                        &painter,
+                                        marquee_rect,
+                                        &comment,
+                                        self.stil_marquee_started_at.elapsed().as_secs_f32(),
+                                        t.text_muted,
+                                    );
                                 }
                             });
                         })

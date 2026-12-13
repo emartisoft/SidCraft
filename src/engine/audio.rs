@@ -99,7 +99,9 @@ where
                 }
             }
         },
-        |err| eprintln!("audio stream error: {err}"),
+        |_err| {
+            // eprintln!("audio stream error: {_err}");
+        },
         None,
     )
 }

@@ -23,7 +23,7 @@ const HISTORY_CAP: usize = 4096;
 /// selected address.
 const RECENT_CAP: usize = 8192;
 /// Decay applied once per video frame when the user has not changed it.
-const DEFAULT_DECAY: u8 = 32;
+const DEFAULT_DECAY: u8 = 16;
 /// Width of the shared strip texture. One texel aggregates a slice of bytes.
 const TEX_WIDTH: usize = 1024;
 /// Every region strip lives in its own texture row.

@@ -175,7 +175,7 @@ pub struct PitchView {
 impl Default for PitchView {
     fn default() -> Self {
         Self {
-            window_secs: 4.0,
+            window_secs: 1.0,
             show: [true; 3],
         }
     }
@@ -216,7 +216,7 @@ impl PitchView {
             crate::theme::slider(
                 ui,
                 egui::Slider::new(&mut self.window_secs, 1.0..=10.0)
-                    .text("second(s)")
+                    .text("second")
                     .max_decimals(1),
             );
             for (v, show) in self.show.iter_mut().enumerate() {

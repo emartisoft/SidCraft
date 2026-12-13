@@ -145,8 +145,8 @@ impl Library {
         if !self.dirty {
             return;
         }
-        if let Err(e) = self.save_to(&Self::path()) {
-            eprintln!("Failed to save library: {e}");
+        if let Err(_e) = self.save_to(&Self::path()) {
+            // eprintln!("Failed to save library: {_e}");
         } else {
             self.dirty = false;
         }

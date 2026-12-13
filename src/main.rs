@@ -1063,6 +1063,8 @@ pub struct SidcraftApp {
     player_card_height: f32,
     /// Erase/type animation for the player panel's last announcement.
     pub dj_announce_anim: DjAnnounceAnimation,
+    /// Timestamp when the current track's STIL comment marquee started.
+    pub stil_marquee_started_at: Instant,
     pub left_open: bool,
     pub right_open: bool,
     /// Frameless compact player; the shell is hidden while it is active.
@@ -1280,8 +1282,8 @@ impl SidcraftApp {
         let mut startup_error = None;
         // The library always contains a Default playlist, and the optional
         // Favourite Top 100 file follows the saved setting before it is listed.
-        if let Err(e) = favourites::sync(config.show_favourite_top_100, &active_mirror_location) {
-            eprintln!("Could not update favourite playlist: {e}");
+        if let Err(_e) = favourites::sync(config.show_favourite_top_100, &active_mirror_location) {
+            // eprintln!("Could not update favourite playlist: {_e}");
         }
         let (mut playlist, mut playlist_path) = startup_playlist(&config);
 
@@ -1331,7 +1333,7 @@ impl SidcraftApp {
         let audio = match AudioOutput::probe() {
             Ok(a) => a,
             Err(e) => {
-                eprintln!("Audio probe error: {e}");
+                // eprintln!("Audio probe error: {e}");
                 panic!("Failed to probe audio device: {e}");
             }
         };
@@ -1373,8 +1375,8 @@ impl SidcraftApp {
             player_options.clone(),
         ) {
             Ok(player) => player,
-            Err(e) => {
-                eprintln!("Initial player creation failed: {e}");
+            Err(_e) => {
+                // eprintln!("Initial player creation failed: {_e}");
                 engine::player::create_shared_player_with_options(
                     &SidFile::silent(),
                     1,
@@ -1450,8 +1452,8 @@ impl SidcraftApp {
             pcm_mixer.push_stereo(left, right);
         }) {
             Ok(s) => Some(s),
-            Err(e) => {
-                eprintln!("Audio start error: {e}");
+            Err(_e) => {
+                // eprintln!("Audio start error: {_e}");
                 None
             }
         };
@@ -1618,6 +1620,7 @@ impl SidcraftApp {
             viz_mode: VizMode::from_config(&config.viz_mode),
             player_card_height: 520.0,
             dj_announce_anim: DjAnnounceAnimation::default(),
+            stil_marquee_started_at: Instant::now(),
             left_open: config.left_panel,
             right_open: config.right_panel,
             mini_mode: false,
@@ -2095,6 +2098,7 @@ impl SidcraftApp {
                 self.total_songs = sid.songs;
                 self.song_elapsed = Duration::ZERO;
                 self.song_resumed_at = Instant::now();
+                self.stil_marquee_started_at = Instant::now();
                 self.paused = false;
 
                 // HVSC Songlengths are keyed by the SID file MD5 (the same lookup
@@ -5112,8 +5116,8 @@ fn run_render_command(args: &config::RenderArgs) -> i32 {
     let tracks = if is_playlist {
         let loaded = match playlist::Playlist::load(&args.input) {
             Ok(loaded) => loaded,
-            Err(e) => {
-                eprintln!("Failed to load playlist: {e}");
+            Err(_e) => {
+                // eprintln!("Failed to load playlist: {_e}");
                 return 1;
             }
         };
@@ -5131,13 +5135,13 @@ fn run_render_command(args: &config::RenderArgs) -> i32 {
     } else {
         let bytes = match fs::read(&args.input) {
             Ok(bytes) => bytes,
-            Err(e) => {
-                eprintln!("Could not read {}: {e}", args.input.display());
+            Err(_e) => {
+                // eprintln!("Could not read {}: {_e}", args.input.display());
                 return 1;
             }
         };
         let Ok(sid) = SidFile::parse(&bytes) else {
-            eprintln!("Could not parse SID file: {}", args.input.display());
+            // eprintln!("Could not parse SID file: {}", args.input.display());
             return 1;
         };
         let subsong = args.subsong.unwrap_or(sid.start_song).clamp(1, sid.songs.max(1));
@@ -5167,13 +5171,13 @@ fn run_render_command(args: &config::RenderArgs) -> i32 {
     for msg in rx {
         match msg {
             ExportMsg::Track {
-                done,
-                total,
-                current,
-                failed,
+                done: _,
+                total: _,
+                current: _,
+                failed: _,
                 ..
             } => {
-                println!("[{done}/{total}] {current} (failed: {failed})");
+                // println!("[{done}/{total}] {current} (failed: {failed})");
             }
             ExportMsg::Finished(result) => {
                 report = Some(result);
@@ -5182,22 +5186,22 @@ fn run_render_command(args: &config::RenderArgs) -> i32 {
         }
     }
     let Some(report) = report else {
-        eprintln!("Render worker stopped unexpectedly");
+        // eprintln!("Render worker stopped unexpectedly");
         return 1;
     };
-    for failure in &report.failures {
-        eprintln!("Failed: {} - {}", failure.name, failure.error);
+    for _failure in &report.failures {
+        // eprintln!("Failed: {} - {}", _failure.name, _failure.error);
     }
     if !report.failures.is_empty() || report.cancelled {
-        eprintln!("Render failed.");
+        // eprintln!("Render failed.");
         return 1;
     }
-    println!(
-        "Rendered {} track{} to {}",
-        report.succeeded,
-        if report.succeeded == 1 { "" } else { "s" },
-        report.destination.display()
-    );
+    // println!(
+    //     "Rendered {} track{} to {}",
+    //     report.succeeded,
+    //     if report.succeeded == 1 { "" } else { "s" },
+    //     report.destination.display()
+    // );
     0
 }
 
@@ -5535,17 +5539,17 @@ fn nudge_console_prompt() {}
 fn main() -> eframe::Result<()> {
     attach_parent_console();
     // Initialize structured logging for network servers and player core.
-    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(env_filter)
-        .try_init();
+    // let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+    //     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // let _ = tracing_subscriber::fmt()
+    //     .with_env_filter(env_filter)
+    //     .try_init();
 
     let server_config = match config::ServerConfig::from_cli() {
         Ok(cfg) => Arc::new(cfg),
         Err(msg) => {
             // clap prints --help / --version via Error::to_string()
-            eprintln!("{msg}");
+            // eprintln!("{msg}");
             if msg.contains("Usage:") || msg.starts_with("sidcraft ") {
                 std::process::exit(0);
             }
@@ -5605,8 +5609,8 @@ fn main() -> eframe::Result<()> {
         .build()
     {
         Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("Failed to start async runtime: {e}");
+        Err(_e) => {
+            // eprintln!("Failed to start async runtime: {_e}");
             std::process::exit(1);
         }
     };
@@ -5624,29 +5628,29 @@ fn main() -> eframe::Result<()> {
         Ok(listeners) => listeners,
         Err(e) => {
             tracing::error!("{e}");
-            eprintln!("{e}");
+            // eprintln!("{e}");
             std::process::exit(1);
         }
     };
 
-    if let Some(ref token) = server_config.token {
-        println!("Using configured access token.");
-        println!(
-            "Audio Stream: http://{}/stream?token={}",
-            server_config.stream_addr, token
-        );
-        println!(
-            "Raw PCM:      http://{}/pcm?token={}",
-            server_config.stream_addr, token
-        );
-        println!(
-            "Control UI:   http://{}/?token={}",
-            server_config.control_addr, token
-        );
+    if let Some(ref _token) = server_config.token {
+        // println!("Using configured access token.");
+        // println!(
+        //     "Audio Stream: http://{}/stream?token={}",
+        //     server_config.stream_addr, _token
+        // );
+        // println!(
+        //     "Raw PCM:      http://{}/pcm?token={}",
+        //     server_config.stream_addr, _token
+        // );
+        // println!(
+        //     "Control UI:   http://{}/?token={}",
+        //     server_config.control_addr, _token
+        // );
     } else {
-        println!("Audio Stream: http://{}/stream", server_config.stream_addr);
-        println!("Raw PCM:      http://{}/pcm", server_config.stream_addr);
-        println!("Control UI:   http://{}/", server_config.control_addr);
+        // println!("Audio Stream: http://{}/stream", server_config.stream_addr);
+        // println!("Raw PCM:      http://{}/pcm", server_config.stream_addr);
+        // println!("Control UI:   http://{}/", server_config.control_addr);
     }
 
     rt.spawn(player_core.run());

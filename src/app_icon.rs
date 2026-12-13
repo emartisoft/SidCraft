@@ -25,8 +25,8 @@ const ICON_PNG: &[u8] = include_bytes!("../icon/sidcraft.png");
 pub fn icon_data() -> Option<IconData> {
     match eframe::icon_data::from_png_bytes(ICON_PNG) {
         Ok(icon) => Some(icon),
-        Err(err) => {
-            eprintln!("Could not decode the application icon: {err}");
+        Err(_err) => {
+            // eprintln!("Could not decode the application icon: {_err}");
             None
         }
     }
