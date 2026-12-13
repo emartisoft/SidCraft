@@ -18,6 +18,7 @@ mod theme;
 mod ui;
 mod update;
 mod visuals;
+mod viz;
 mod window_alpha;
 
 use csdb::SidRelease;
@@ -196,17 +197,22 @@ pub enum VizMode {
     Checkerboard,
     /// Live SID register dump ($D400–$D418).
     Registers,
+    /// Per-voice pitch graph with note names and cent deviation.
+    PitchGraph,
+    /// 64 KB memory write heat map.
+    MemoryHeatMap,
 }
 
 impl VizMode {
     /// Every visualiser, in the order shown in the pickers.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Scope,
         Self::Vu,
         Self::Spectrum,
         Self::Spectrogram,
         Self::Oscilloscope,
         Self::PianoRoll,
+        Self::PitchGraph,
         Self::Filter,
         Self::Adsr,
         Self::RasterBars,
@@ -214,6 +220,7 @@ impl VizMode {
         Self::Starfield,
         Self::Checkerboard,
         Self::Registers,
+        Self::MemoryHeatMap,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -231,6 +238,8 @@ impl VizMode {
             Self::Starfield => "Starfield",
             Self::Checkerboard => "Checkerboard",
             Self::Registers => "SID registers",
+            Self::PitchGraph => "Pitch graph",
+            Self::MemoryHeatMap => "Memory heat map",
         }
     }
 
@@ -249,6 +258,8 @@ impl VizMode {
             Self::Starfield => "starfield",
             Self::Checkerboard => "checkerboard",
             Self::Registers => "registers",
+            Self::PitchGraph => "pitchgraph",
+            Self::MemoryHeatMap => "heatmap",
         }
     }
 
@@ -889,6 +900,17 @@ pub struct SidcraftApp {
     audio_samples: Vec<f32>,
     /// Piano-roll history per voice.
     note_history: Vec<Vec<NoteSample>>,
+    /// Pitch-graph and heat-map history, fed by the emulation thread.
+    viz_hub: crate::viz::VizHub,
+    viz_rx: std::sync::mpsc::Receiver<crate::viz::WriteEvent>,
+    /// Pitch-graph view settings (window, range, voice visibility).
+    pitch_view: crate::viz::pitch::PitchView,
+    /// Heat-map view settings (texture cache).
+    heat_view: crate::viz::heatmap::HeatMapView,
+    /// Inclusive address range of the loaded tune, for the heat map.
+    viz_tune_range: Option<(u16, u16)>,
+    /// Last `Player::viz_generation` seen, to clear history on song changes.
+    viz_generation: u64,
     /// Current register state per voice.
     voice_infos: Vec<VoiceInfo>,
     /// Current filter configuration per SID chip.
@@ -1464,6 +1486,17 @@ impl SidcraftApp {
             }
         });
 
+        // Visualiser write channel. It is bounded and the emulation thread only
+        // ever uses `try_send`, so a slow UI can drop events but never stall
+        // the audio callback.
+        let (viz_tx, viz_rx) =
+            std::sync::mpsc::sync_channel(crate::viz::CHANNEL_CAPACITY);
+        let (viz_clock, viz_cpf) = {
+            let mut p = lock_player(&player);
+            p.attach_viz_channel(Some(viz_tx));
+            (f64::from(p.clock_hz()), u64::from(p.cycles_per_frame()))
+        };
+
         let mut app = Self {
             player,
             sid_file: SidFile::silent(),
@@ -1483,6 +1516,12 @@ impl SidcraftApp {
             spectrogram: Spectrogram::new(),
             audio_samples: Vec::new(),
             note_history: Vec::new(),
+            viz_hub: crate::viz::VizHub::new(viz_clock, viz_cpf),
+            viz_rx,
+            pitch_view: crate::viz::pitch::PitchView::default(),
+            heat_view: crate::viz::heatmap::HeatMapView::default(),
+            viz_tune_range: None,
+            viz_generation: 0,
             voice_infos: Vec::new(),
             filter_infos: Vec::new(),
             filter_curve_grid: Vec::new(),

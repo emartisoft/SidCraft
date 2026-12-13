@@ -238,7 +238,7 @@ The Settings panel also offers:
   copying new files into the folder. **Test** makes the selected voice say
   “Microphone check, one, two, three. Testing levels now.”; it works even while
   playback is paused.
-- **Language** — American English, British English, Japanese, Spanish, French
+- **Language** — US American English, British English, Japanese, Spanish, French
   or Italian; this is passed to Kokoro's `with_language`.
 - **Speech speed** — the multiplier passed to `with_speed` (0.5×–2×).
 - **Music volume while speaking** — the SID level used under the voice; the

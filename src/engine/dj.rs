@@ -39,23 +39,23 @@ const MODEL_RESOLVE_BASE: &str = "https://huggingface.co/hexgrad/Kokoro-82M/reso
 pub const MIN_ANNOUNCE_TRACK_DURATION: Duration = Duration::from_secs(30);
 
 /// Default SID volume while the DJ is speaking (0.0 - 1.0).
-pub const DEFAULT_MUSIC_VOLUME_DURING_TALK: f32 = 0.25;
+pub const DEFAULT_MUSIC_VOLUME_DURING_TALK: f32 = 0.35;
 
 /// Extra gain applied to the synthesized voice.
 const VOICE_GAIN: f32 = 0.9;
 
 /// Default Kokoro voice used for the announcements.
-pub const DEFAULT_VOICE: &str = "am_santa";
+pub const DEFAULT_VOICE: &str = "af_jessica";
 
 /// Default speaking-rate multiplier.
-pub const DEFAULT_SPEED: f32 = 1.0;
+pub const DEFAULT_SPEED: f32 = 0.9;
 
 /// Default language code passed to `SynthesisRequest::with_language`.
 pub const DEFAULT_LANGUAGE: &str = "en-us";
 
 /// Language choices for the Settings picker: `(any-tts code, display label)`.
 pub const LANGUAGES: &[(&str, &str)] = &[
-    ("en-us", "🇺🇸 American English"),
+    ("en-us", "US American English"),
     ("en-gb", "🇬🇧 British English"),
     ("ja", "🇯🇵 Japanese"),
     ("es", "🇪🇸 Spanish"),

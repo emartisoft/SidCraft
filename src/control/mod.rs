@@ -11,6 +11,7 @@
 use crate::audio::mixer::{STREAM_CHANNELS, STREAM_SAMPLE_RATE};
 use crate::config::ServerConfig;
 use crate::player::{PlayerCommand, PlayerHandle, PlayerState};
+use crate::theme::AccentColor;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{ConnectInfo, Query, State, WebSocketUpgrade};
 use axum::http::header::AUTHORIZATION;
@@ -20,22 +21,22 @@ use axum::routing::get;
 use axum::Router;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::net::TcpListener;
 
 const CONTROL_HTML: &str = include_str!("control.html");
 
-/// Shared dark flag for the remote control web UI.
+/// Shared theme flag for the remote control web UI.
 /// The main window updates it whenever the resolved theme changes, so the
 /// control page follows the theme set in Settings.
 #[derive(Clone)]
-pub struct ThemeSignal(Arc<AtomicBool>);
+pub struct ThemeSignal(Arc<AtomicBool>, Arc<AtomicU8>);
 
 impl ThemeSignal {
     pub fn new() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
+        Self(Arc::new(AtomicBool::new(false)), Arc::new(AtomicU8::new(0)))
     }
 
     /// Set the dark flag.
@@ -46,6 +47,21 @@ impl ThemeSignal {
     /// Read the dark flag.
     pub fn is_dark(&self) -> bool {
         self.0.load(Ordering::Relaxed)
+    }
+
+    /// Set the accent hue, so the control page follows the Settings accent.
+    pub fn set_accent(&self, accent: AccentColor) {
+        let index = AccentColor::ALL
+            .iter()
+            .position(|a| *a == accent)
+            .unwrap_or(0);
+        self.1.store(index as u8, Ordering::Relaxed);
+    }
+
+    /// The currently published accent.
+    pub fn accent(&self) -> AccentColor {
+        let index = self.1.load(Ordering::Relaxed) as usize;
+        AccentColor::ALL.get(index).copied().unwrap_or_default()
     }
 }
 
@@ -145,10 +161,17 @@ async fn index_handler(
         tracing::warn!(%peer, "Rejected control UI access: IP not in allowlist");
         return StatusCode::FORBIDDEN.into_response();
     }
-    // Inject the current theme into the embedded page so it matches the
-    // main window's theme setting.
-    let theme = if state.theme.is_dark() { "dark" } else { "light" };
-    let html = CONTROL_HTML.replace("__SIDECRAFT_THEME__", theme);
+    // Inject the current theme and accent into the embedded page so it
+    // matches the main window's theme setting.
+    let theme = if state.theme.is_dark() {
+        "dark"
+    } else {
+        "light"
+    };
+    let accent = state.theme.accent().config_key();
+    let html = CONTROL_HTML
+        .replace("__SIDECRAFT_THEME__", theme)
+        .replace("__SIDECRAFT_ACCENT__", accent);
     Html(html).into_response()
 }
 
@@ -279,12 +302,14 @@ struct ControlMessage {
     #[serde(flatten)]
     state: PlayerState,
     theme: String,
+    accent: String,
 }
 
 fn control_message(state: &PlayerState, theme: &ThemeSignal) -> ControlMessage {
     ControlMessage {
         state: state.clone(),
         theme: if theme.is_dark() { "dark" } else { "light" }.to_string(),
+        accent: theme.accent().config_key().to_string(),
     }
 }
 
@@ -324,7 +349,16 @@ mod tests {
         let json = serde_json::to_string(&control_message(&state, &theme)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["theme"], "light");
+        assert_eq!(value["accent"], "blue");
         assert_eq!(value["playing"], false);
         assert!(value.get("track_title").is_some());
+    }
+
+    #[test]
+    fn theme_signal_carries_the_accent() {
+        let theme = ThemeSignal::new();
+        theme.set_accent(AccentColor::Red);
+        assert_eq!(theme.accent(), AccentColor::Red);
+        assert_eq!(theme.accent().config_key(), "red");
     }
 }

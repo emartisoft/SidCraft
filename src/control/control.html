@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="__SIDECRAFT_THEME__">
+<html lang="en" data-theme="__SIDECRAFT_THEME__" data-accent="__SIDECRAFT_ACCENT__">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -336,6 +336,44 @@
     document.documentElement.setAttribute("data-theme", kind === "light" ? "light" : "dark");
   }
 
+  // Accent hues used by the remote control page. The base is the accent
+  // swatch; the hover, soft and border tones are derived from it.
+  const ACCENT_HEX = {
+    blue: "#3b7bec",
+    red: "#dd4f4b",
+    green: "#2aa664",
+    yellow: "#d9b34e",
+    orange: "#e6862c",
+    turquoise: "#22aca8"
+  };
+
+  function hexToRgb(hex) {
+    const v = hex.replace("#", "");
+    return [
+      parseInt(v.slice(0, 2), 16),
+      parseInt(v.slice(2, 4), 16),
+      parseInt(v.slice(4, 6), 16)
+    ];
+  }
+
+  function applyAccent(key) {
+    const base = ACCENT_HEX[key];
+    if (!base) return;
+    const rgb = hexToRgb(base);
+    const hover = rgb.map((c) => Math.round(c + (255 - c) * 0.2));
+    const hoverHex = "#" + hover.map((c) => c.toString(16).padStart(2, "0")).join("");
+    const rgbList = rgb.join(",");
+    document.documentElement.style.setProperty("--accent", base);
+    document.documentElement.style.setProperty("--accent-hover", hoverHex);
+    document.documentElement.style.setProperty("--accent-soft", "rgba(" + rgbList + ", 0.16)");
+    document.documentElement.style.setProperty("--accent-border", "rgba(" + rgbList + ", 0.45)");
+  }
+
+  // Apply the accent injected by the server at load time.
+  if (document.documentElement.dataset.accent) {
+    applyAccent(document.documentElement.dataset.accent);
+  }
+
   const connDot = document.getElementById("connDot");
   const connText = document.getElementById("connText");
   const listenersCount = document.getElementById("listenersCount");
@@ -382,9 +420,12 @@
   const PAUSE_SVG = '<svg viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>';
 
   function renderState(s) {
-    // Live theme updates arrive with every state message.
+    // Live theme and accent updates arrive with every state message.
     if (typeof s.theme !== "undefined") {
       applyTheme(s.theme);
+    }
+    if (typeof s.accent !== "undefined") {
+      applyAccent(s.accent);
     }
     currentState = s;
     trackTitle.textContent = (s.track_title || "No track loaded").replace(/\.sid$/i, "");

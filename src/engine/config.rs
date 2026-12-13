@@ -34,7 +34,7 @@ fn default_viz_mode() -> String {
 }
 
 const fn default_mini_opacity() -> f32 {
-    0.64
+    0.9
 }
 
 const fn default_dj_enabled() -> bool {
@@ -62,7 +62,7 @@ fn default_video_standard() -> String {
 }
 
 fn default_pan_mode() -> String {
-    "auto".to_string()
+    "preset".to_string()
 }
 
 /// A user-managed HVSC mirror: an HTTP directory root, a `?dir=` lister or a
@@ -160,7 +160,7 @@ pub struct Config {
     #[serde(default)]
     pub mini_height: Option<f32>,
     /// Mini-player window opacity, from 0.25 (translucent) to 1.0 (opaque).
-    /// Fresh installs start at 0.64 (64%); existing saved values are kept.
+    /// Fresh installs start at 0.9 (90%); existing saved values are kept.
     #[serde(default = "default_mini_opacity")]
     pub mini_opacity: f32,
     /// Open directly in the frameless mini player on launch.
@@ -372,10 +372,11 @@ mod tests {
     #[test]
     fn default_dj_settings_match_the_requested_config() {
         let config = Config::default();
-        assert_eq!(config.dj_voice, "am_santa");
-        assert_eq!(config.dj_speed, 1.0);
-        assert_eq!(config.dj_music_volume, 0.25);
+        assert_eq!(config.dj_voice, "af_jessica");
+        assert_eq!(config.dj_speed, 0.9);
+        assert_eq!(config.dj_music_volume, 0.35);
         assert_eq!(config.dj_language, "en-us");
+        assert_eq!(config.pan_mode, "preset");
     }
 
     #[test]

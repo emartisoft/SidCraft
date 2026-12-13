@@ -105,10 +105,30 @@ impl eframe::App for SidcraftApp {
             );
         let capture_envelopes = viz_visible && matches!(viz_mode, VizMode::Scope | VizMode::Adsr);
         let capture_notes = viz_visible && viz_mode == VizMode::PianoRoll;
+        // Memory traffic is only observed while a view that needs it is on
+        // screen: SID register writes for the pitch graph, all writes for the
+        // heat map. Everything else keeps the emulation thread untouched.
+        let watch = if !viz_visible {
+            crate::viz::WatchMode::Off
+        } else {
+            match viz_mode {
+                VizMode::PitchGraph => crate::viz::WatchMode::Sid,
+                VizMode::MemoryHeatMap => crate::viz::WatchMode::All,
+                _ => crate::viz::WatchMode::Off,
+            }
+        };
+        let mut viz_cycle: Option<u64> = None;
+        let mut viz_generation: Option<u64> = None;
+        let mut viz_timing: Option<(f64, u64)> = None;
         let mut player_error: Option<String> = None;
         let mut player_paused = false;
         if let Some(mut p) = try_lock_player(&self.player) {
             p.set_analysis_capture(capture_audio, capture_envelopes, capture_notes);
+            p.set_memory_watch(watch);
+            viz_cycle = Some(p.cycle_count());
+            viz_generation = Some(p.viz_generation());
+            viz_timing = Some((f64::from(p.clock_hz()), u64::from(p.cycles_per_frame())));
+            self.viz_tune_range = p.tune_address_range();
             player_error = p.take_error();
             player_paused = p.is_paused();
             if show_meters_or_scopes {
@@ -149,7 +169,9 @@ impl eframe::App for SidcraftApp {
                     | VizMode::RasterBars
                     | VizMode::Plasma
                     | VizMode::Starfield
-                    | VizMode::Checkerboard => {}
+                    | VizMode::Checkerboard
+                    | VizMode::PitchGraph
+                    | VizMode::MemoryHeatMap => {}
                 }
             }
         }
@@ -158,6 +180,36 @@ impl eframe::App for SidcraftApp {
             self.set_status(err);
         } else if player_paused && !self.paused {
             self.paused = true;
+        }
+
+        // Keep the trackers on the player's PAL/NTSC timing. Changing the video
+        // standard rebuilds them, which also drops history in the old clock.
+        if let Some((clock, cycles_per_frame)) = viz_timing
+            .filter(|&(clock, cycles_per_frame)| {
+                !self.viz_hub.matches(clock, cycles_per_frame)
+            })
+        {
+            self.viz_hub.reconfigure(clock, cycles_per_frame);
+        }
+
+        // Feed the pitch graph and heat map from the emulation channel. When
+        // neither view is visible, drop anything queued so a later view never
+        // replays stale traffic.
+        if viz_visible && matches!(viz_mode, VizMode::PitchGraph | VizMode::MemoryHeatMap) {
+            // A new tune/song invalidates both histories; reset first so the
+            // events already queued for it repopulate the register shadow.
+            if let Some(generation) =
+                viz_generation.filter(|&generation| generation != self.viz_generation)
+            {
+                self.viz_generation = generation;
+                self.viz_hub.reset_at(viz_cycle.unwrap_or(0));
+            }
+            self.viz_hub.drain(&self.viz_rx);
+            if let Some(cycle) = viz_cycle {
+                self.viz_hub.tick(cycle);
+            }
+        } else {
+            while self.viz_rx.try_recv().is_ok() {}
         }
 
         // The FFT only runs while one of the spectrum views is actually visible.
@@ -194,8 +246,10 @@ impl eframe::App for SidcraftApp {
         // install the matching design tokens and egui style for this frame.
         let system_dark = ctx.system_theme().map(|t| t == egui::Theme::Dark);
         let kind = self.theme_pref.resolve(system_dark, ThemeKind::Light);
-        // Publish the resolved kind to the remote control web UI.
+        // Publish the resolved kind and accent hue to the remote control
+        // web UI.
         self.theme_signal.set(kind == ThemeKind::Dark);
+        self.theme_signal.set_accent(self.accent);
         let applied = Some((kind, self.accent));
         if self.applied_theme != applied {
             theme::apply(ctx, kind, self.accent);
@@ -468,6 +522,8 @@ impl SidcraftApp {
                     VizMode::Spectrogram => self.paint_spectrogram(ui, &t, viz_rect, true),
                     VizMode::Oscilloscope => self.paint_oscilloscope(ui, &t, viz_rect, true),
                     VizMode::PianoRoll => self.paint_piano_roll(ui, &t, viz_rect, true),
+                    VizMode::PitchGraph => self.paint_pitch_graph(ui, &t, viz_rect, true),
+                    VizMode::MemoryHeatMap => self.paint_heat_map(ui, &t, viz_rect, true),
                     VizMode::Filter => self.paint_filter(ui, &t, viz_rect, true),
                     VizMode::Adsr => self.paint_adsr(ui, &t, viz_rect, true),
                     VizMode::RasterBars => self.paint_raster_bars(ui, &t, viz_rect, true),
@@ -1641,6 +1697,18 @@ impl SidcraftApp {
 
                                 ui.add_space(14.0);
 
+                                match self.viz_mode {
+                                    VizMode::PitchGraph => {
+                                        self.pitch_view.controls(ui);
+                                        ui.add_space(4.0);
+                                    }
+                                    VizMode::MemoryHeatMap => {
+                                        self.heat_view.controls(ui, &mut self.viz_hub.heat);
+                                        ui.add_space(4.0);
+                                    }
+                                    _ => {}
+                                }
+
                                 let (display_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 276.0), Sense::hover());
                                 match self.viz_mode {
                                     VizMode::Scope => self.paint_scope(ui, &t, display_rect, false),
@@ -1653,6 +1721,12 @@ impl SidcraftApp {
                                         self.paint_oscilloscope(ui, &t, display_rect, false);
                                     }
                                     VizMode::PianoRoll => self.paint_piano_roll(ui, &t, display_rect, false),
+                                    VizMode::PitchGraph => {
+                                        self.paint_pitch_graph(ui, &t, display_rect, false);
+                                    }
+                                    VizMode::MemoryHeatMap => {
+                                        self.paint_heat_map(ui, &t, display_rect, false);
+                                    }
                                     VizMode::Filter => self.paint_filter(ui, &t, display_rect, false),
                                     VizMode::Adsr => self.paint_adsr(ui, &t, display_rect, false),
                                     VizMode::RasterBars => self.paint_raster_bars(ui, &t, display_rect, false),
@@ -3519,7 +3593,8 @@ impl SidcraftApp {
                                             .color(t.text_faint),
                                     ),
                                 );
-                                ui.add(
+                                crate::theme::slider(
+                                    ui,
                                     egui::Slider::new(&mut self.export_settings.gain, 0.0..=1.5)
                                         .show_value(true),
                                 );
@@ -4222,7 +4297,8 @@ impl SidcraftApp {
                                     .color(t.text),
                             );
                             let mut opacity = self.mini_opacity;
-                            ui.add(
+                            crate::theme::slider(
+                                ui,
                                 egui::Slider::new(&mut opacity, 0.25..=1.0)
                                     .text("")
                                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
@@ -4616,7 +4692,8 @@ impl SidcraftApp {
                                 }
                             });
                             let mut speed = self.dj.speed();
-                            let speed_resp = ui.add(
+                            let speed_resp = crate::theme::slider(
+                                ui,
                                 egui::Slider::new(&mut speed, 0.5..=2.0).text("Speech speed"),
                             );
                             if speed_resp.changed() {
@@ -4629,7 +4706,8 @@ impl SidcraftApp {
                                 self.config.save();
                             }
                             let mut volume = self.dj.music_volume();
-                            let vol_resp = ui.add(
+                            let vol_resp = crate::theme::slider(
+                                ui,
                                 egui::Slider::new(&mut volume, 0.0..=1.0)
                                     .text("Music volume while speaking"),
                             );

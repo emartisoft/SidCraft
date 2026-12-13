@@ -13,7 +13,7 @@ SidCraft is a Rust-based desktop player for Commodore 64 SID music files in PSID
 - Generate random playlists from the HVSC index (5-100 tracks, from Demos, Games, and/or Musicians) and save them to the library. Filter by composer, year, chip count, PSID/RSID, and PAL/NTSC (header filters work with a local HVSC folder).
 - Show STIL metadata (title/artist/comment) and identify the SID player/routine when available.
 - Rate tunes (1-5 stars), track play counts, and keep a play history. Starred tunes are kept in a "Rated Tunes" playlist (sorted by recent activity); 0-star tunes are removed from it.
-- Choose from visualisations including envelope, VU meter, spectrum, spectrogram, oscilloscope, piano roll, filter, ADSR, C64-style demo effects, and a SID register view.
+- Choose from visualisations including envelope, VU meter, spectrum, spectrogram, oscilloscope, piano roll, pitch graph, filter, ADSR, C64-style demo effects, a SID register view, and a 64 KB memory write heat map.
 - Use a frameless mini player (Ctrl+M) with transport controls, a progress bar, and a compact visualisation. Resize it, adjust its opacity, or set it to start on launch.
 - Export tunes to WAV, FLAC, or MP3, with control over duration, fade-out, sample rate, and gain. Mute individual voices. Exports can include metadata tags (title/artist/album/year/comment).
 - Render from the command line (single SID or playlist) to WAV/FLAC/MP3 without opening the GUI.

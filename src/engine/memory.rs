@@ -10,8 +10,10 @@
 use crate::engine::cia::{Cia, Cia1};
 use crate::engine::sid_file::PRIMARY_SID_ADDRESS;
 use crate::engine::vic::Vic;
+use crate::viz::{WatchMode, WriteEvent};
 use mos6502::memory::Bus;
 use residfp::{ChipModel, Sid};
+use std::sync::mpsc::SyncSender;
 
 const RAM_SIZE: usize = 65536;
 const SID_REGISTER_COUNT: u16 = 0x20;
@@ -287,6 +289,12 @@ pub struct C64Memory {
     /// uses it to re-arm edge detection if the timer underflows again in the
     /// same instruction tick (otherwise that rising edge would be missed).
     nmi_ack_seen: bool,
+    /// Mirror of the CPU cycle counter, stamped into captured writes.
+    cycle: u64,
+    /// Optional non-blocking sink for captured writes (visualisers).
+    write_tx: Option<SyncSender<WriteEvent>>,
+    /// Which writes should be reported to `write_tx`.
+    watch: WatchMode,
 }
 
 impl C64Memory {
@@ -301,6 +309,9 @@ impl C64Memory {
             bank_config: BANK_DEFAULT,
             irq_routed: false,
             nmi_ack_seen: false,
+            cycle: 0,
+            write_tx: None,
+            watch: WatchMode::Off,
         };
         mem.init_zeropage_defaults();
         mem
@@ -380,6 +391,41 @@ impl C64Memory {
         self.cia1.tick(cycles);
         self.cia2.tick(cycles);
         self.vic.tick(cycles);
+    }
+
+    /// Keeps the cycle stamp used for captured writes in step with the CPU.
+    pub const fn set_cycle(&mut self, cycle: u64) {
+        self.cycle = cycle;
+    }
+
+    /// Installs (or removes) the non-blocking write sink used by the visualisers.
+    pub fn set_write_observer(&mut self, tx: Option<SyncSender<WriteEvent>>) {
+        self.write_tx = tx;
+    }
+
+    /// Chooses which writes are sent to the observer.
+    pub const fn set_watch_mode(&mut self, mode: WatchMode) {
+        self.watch = mode;
+    }
+
+    /// Reports a write to the visualiser sink without ever blocking the CPU.
+    #[inline]
+    fn observe_write(&self, addr: u16, val: u8) {
+        let Some(tx) = &self.write_tx else {
+            return;
+        };
+        let wanted = match self.watch {
+            WatchMode::Off => false,
+            WatchMode::Sid => (0xD400..=0xD41C).contains(&addr),
+            WatchMode::All => true,
+        };
+        if wanted {
+            let _ = tx.try_send(WriteEvent {
+                cycle: self.cycle,
+                addr,
+                value: val,
+            });
+        }
     }
 
     /// Configures the video standard for VIC-II (PAL vs NTSC).
@@ -478,6 +524,7 @@ impl Bus for C64Memory {
     }
 
     fn set_byte(&mut self, addr: u16, val: u8) {
+        self.observe_write(addr, val);
         if addr == BANK_CONFIG_ADDR {
             self.bank_config = val;
             return;
@@ -722,5 +769,32 @@ mod tests {
         assert_eq!(mem.get_byte(0xFE44), OPCODE_JMP_INDIRECT);
         assert_eq!(mem.get_byte(0xFE45), 0x18);
         assert_eq!(mem.get_byte(0xFE46), 0x03);
+    }
+
+    #[test]
+    fn write_observer_reports_only_the_requested_traffic() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let mut mem = memory();
+        mem.set_write_observer(Some(tx));
+        mem.set_cycle(1234);
+
+        // Capture off: nothing may reach the channel.
+        mem.set_byte(0xD400, 0x45);
+        assert!(rx.try_recv().is_err());
+
+        // SID-only mode filters RAM writes but keeps the register window.
+        mem.set_watch_mode(WatchMode::Sid);
+        mem.set_byte(0x0400, 0x01);
+        mem.set_byte(0xD401, 0x1D);
+        let ev = rx.try_recv().expect("SID write was not reported");
+        assert_eq!((ev.cycle, ev.addr, ev.value), (1234, 0xD401, 0x1D));
+        assert!(rx.try_recv().is_err(), "RAM write leaked into SID mode");
+
+        // Full mode reports RAM and I/O writes with the current cycle stamp.
+        mem.set_watch_mode(WatchMode::All);
+        mem.set_cycle(9999);
+        mem.set_byte(0xC000, 0x77);
+        let ev = rx.try_recv().expect("RAM write was not reported");
+        assert_eq!((ev.cycle, ev.addr, ev.value), (9999, 0xC000, 0x77));
     }
 }

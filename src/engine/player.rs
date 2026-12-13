@@ -7,6 +7,7 @@
 
 use crate::engine::memory::C64Memory;
 use crate::engine::sid_file::{PanPosition, SidFile};
+use crate::viz::{WatchMode, WriteEvent};
 use mos6502::cpu::CPU;
 use mos6502::instruction::Nmos6502;
 use mos6502::memory::{
@@ -18,6 +19,7 @@ pub use residfp::SamplingMethod;
 use residfp::{ChipModel, clock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::sync::mpsc::SyncSender;
 use std::{error, fmt};
 const PAL_FRAME_CYCLES: u32 = 19_656;
 const NTSC_FRAME_CYCLES: u32 = 17_045;
@@ -231,6 +233,9 @@ pub struct Player {
     capture_audio_samples: bool,
     capture_envelopes: bool,
     capture_notes: bool,
+    /// Bumped whenever a different tune/song starts, so visualisers can clear
+    /// history that belongs to the previous song.
+    viz_generation: u64,
 }
 
 /// Optional construction parameters for [`Player::new_with_options`].
@@ -394,6 +399,7 @@ impl Player {
             capture_audio_samples: true,
             capture_envelopes: true,
             capture_notes: true,
+            viz_generation: 0,
         };
         player.ensure_pan_len();
         player.apply_drive_mode(song);
@@ -412,6 +418,46 @@ impl Player {
         self.capture_audio_samples = audio_samples;
         self.capture_envelopes = envelopes;
         self.capture_notes = notes;
+    }
+
+    /// Installs the non-blocking write channel used by the pitch graph and the
+    /// memory heat map. Passing `None` detaches it.
+    pub fn attach_viz_channel(&mut self, tx: Option<SyncSender<WriteEvent>>) {
+        self.cpu.memory.set_write_observer(tx);
+    }
+
+    /// Chooses how much memory traffic the visualiser channel receives.
+    pub const fn set_memory_watch(&mut self, mode: WatchMode) {
+        self.cpu.memory.set_watch_mode(mode);
+    }
+
+    /// Current CPU cycle, used to time-stamp visualiser frames.
+    pub const fn cycle_count(&self) -> u64 {
+        self.cpu.cycles
+    }
+
+    pub const fn clock_hz(&self) -> u32 {
+        self.clock_hz
+    }
+
+    pub const fn cycles_per_frame(&self) -> u32 {
+        self.cycles_per_frame
+    }
+
+    /// Changes whenever a different tune or song starts.
+    pub const fn viz_generation(&self) -> u64 {
+        self.viz_generation
+    }
+
+    /// Inclusive address range occupied by the loaded tune payload, used by the
+    /// memory heat map to show only the SID's own code/data instead of all 64 KB.
+    pub fn tune_address_range(&self) -> Option<(u16, u16)> {
+        if self.sid_data.is_empty() {
+            return None;
+        }
+        let start = u32::from(self.load_address);
+        let last = (start + self.sid_data.len() as u32 - 1).min(0xFFFF) as u16;
+        Some((self.load_address, last))
     }
 
     /// Fills the buffer with audio samples, advancing emulation accordingly.
@@ -594,6 +640,8 @@ impl Player {
     /// routine is running) and ticks all per-cycle peripherals by the same delta.
     /// Returns `false` to halt the buffer (runaway routine, etc.).
     fn advance_one_step(&mut self) -> bool {
+        // Writes inside this instruction are time-stamped with its start cycle.
+        self.cpu.memory.set_cycle(self.cpu.cycles);
         let at_sentinel = self.cpu.registers.program_counter == SENTINEL_PC;
 
         // NMI is edge-triggered (rising edge on CIA2 IRQ line) and non-maskable.
@@ -1206,6 +1254,7 @@ impl Player {
         self.last_nmi_state = false;
         self.paused = false;
         self.playback_error = None;
+        self.viz_generation = self.viz_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -1529,6 +1578,7 @@ fn run_routine(
             return Ok(());
         }
         let prev_cycles = cpu.cycles;
+        cpu.memory.set_cycle(prev_cycles);
         cpu.single_step();
         let elapsed = (cpu.cycles - prev_cycles).max(1);
         cpu.memory.tick(elapsed);

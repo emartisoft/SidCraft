@@ -974,6 +974,36 @@ impl SidcraftApp {
         }
     }
 
+    /// Per-voice pitch graph fed by SID register writes.
+    pub(super) fn paint_pitch_graph(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        rect: Rect,
+        compact: bool,
+    ) {
+        let inner = self.display_chrome(ui, t, rect, compact);
+        self.pitch_view
+            .paint(ui, inner, &self.viz_hub.pitch, compact);
+    }
+
+    /// 64 KB memory write heat map.
+    pub(super) fn paint_heat_map(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        rect: Rect,
+        compact: bool,
+    ) {
+        let inner = self.display_chrome(ui, t, rect, compact);
+        self.heat_view.paint(
+            ui,
+            inner,
+            &mut self.viz_hub.heat,
+            self.viz_tune_range,
+            compact,
+        );
+    }
 }
 
 fn build_filter_curve_grid(steps: usize) -> Vec<(f32, f32)> {

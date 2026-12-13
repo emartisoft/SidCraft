@@ -491,6 +491,28 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind, accent: AccentColor) {
     });
 }
 
+/// Adds a slider whose rail is drawn as a visible horizontal line, with a
+/// handle circle sitting on it.
+///
+/// egui paints the slider rail with `widgets.inactive.bg_fill`, which this
+/// theme also uses for checkbox and radio boxes. The rail colour, rail
+/// thickness and the accent-filled trailing section are scoped to the slider
+/// here, so those widgets keep their normal background while every slider in
+/// the app looks like a handle on a line.
+pub fn slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) -> egui::Response {
+    let t = Tokens::get(ui.ctx());
+    let mut style = (**ui.style()).clone();
+    style.spacing.slider_rail_height = 4.0;
+    style.visuals.widgets.inactive.bg_fill = t.border;
+    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, t.text);
+    style.visuals.slider_trailing_fill = true;
+    ui.scope(|ui| {
+        ui.set_style(style);
+        ui.add(slider)
+    })
+    .inner
+}
+
 // Typography helpers: the shell uses one proportional family and one mono family.
 
 pub fn regular(size: f32) -> FontId {
