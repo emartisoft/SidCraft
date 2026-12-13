@@ -36,7 +36,8 @@ use engine::sid_meta::{SidMeta, SidMetaIndex};
 use engine::sidid::SidIdDb;
 use rand::seq::SliceRandom;
 use engine::player::{
-    FilterInfo, NoteSample, SamplingMethod, SharedPlayer, VoiceInfo,
+    FilterInfo, NoteSample, Player, PlayerError, PlayerOptions, SamplingMethod, SharedPlayer,
+    VoiceInfo,
     lock_player, try_lock_player,
 };
 use engine::playlist::{self, extract_filename, Playlist};
@@ -46,7 +47,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use update::ReleaseInfo;
@@ -872,6 +873,14 @@ enum UpdateAsyncMsg {
     DownloadFailed(String),
 }
 
+struct SidLoadMsg {
+    generation: u64,
+    sid: SidFile,
+    song: u16,
+    source: Option<String>,
+    result: Result<Player, PlayerError>,
+}
+
 pub struct SidcraftApp {
     player: SharedPlayer,
     sid_file: SidFile,
@@ -903,6 +912,7 @@ pub struct SidcraftApp {
     /// Pitch-graph and heat-map history, fed by the emulation thread.
     viz_hub: crate::viz::VizHub,
     viz_rx: std::sync::mpsc::Receiver<crate::viz::WriteEvent>,
+    viz_tx: SyncSender<crate::viz::WriteEvent>,
     /// Pitch-graph view settings (window, range, voice visibility).
     pitch_view: crate::viz::pitch::PitchView,
     /// Heat-map view settings (texture cache).
@@ -948,6 +958,11 @@ pub struct SidcraftApp {
     seek_rx: Receiver<u64>,
     seek_target: Duration,
     pub seeking: bool,
+    sid_load_tx: Sender<SidLoadMsg>,
+    sid_load_rx: Receiver<SidLoadMsg>,
+    sid_load_generation: u64,
+    sid_load_cancel: Arc<AtomicBool>,
+    repaint_ctx: egui::Context,
     pub current_source: Option<String>,
     pub volume: Arc<AtomicU32>,
     pub muted: Arc<AtomicBool>,
@@ -1360,37 +1375,23 @@ impl SidcraftApp {
         );
         let dj_mixer = dj.mixer();
 
-        // The initial playlist entry may be unplayable (RSID needing hardware we
-        // don't emulate, broken file, ...). Never abort startup for that: fall
-        // back to the silent stub and let `load_sid_direct` below report the
-        // failure in the status bar while the rest of the app stays usable.
-        let player_options = engine::player::PlayerOptions {
+        // Start with a silent player so the startup tune's init routine is
+        // prepared asynchronously by `load_sid_direct`.
+        let silent_sid = SidFile::silent();
+        let player_options = PlayerOptions {
             video_standard: config.video_standard_override(),
-            pan_positions: config.pan_positions(sid_file.sid_count()),
-            pan_from_file: config.pan_mode == "auto",
+            pan_positions: config.pan_positions(silent_sid.sid_count()),
+            pan_from_file: false,
         };
-        let player = match engine::player::create_shared_player_with_options(
-            &sid_file,
-            initial_song,
+        let player = engine::player::create_shared_player_with_options(
+            &silent_sid,
+            1,
             sample_rate,
             None,
             sampling_method,
-            player_options.clone(),
-        ) {
-            Ok(player) => player,
-            Err(_e) => {
-                // eprintln!("Initial player creation failed: {_e}");
-                engine::player::create_shared_player_with_options(
-                    &SidFile::silent(),
-                    1,
-                    sample_rate,
-                    None,
-                    sampling_method,
-                    player_options,
-                )
-                .expect("silent player creation failed")
-            }
-        };
+            player_options,
+        )
+        .expect("silent player creation failed");
 
         let chip_models = lock_player(&player).chip_models().to_vec();
         let sid_count = chip_models.len();
@@ -1467,6 +1468,7 @@ impl SidcraftApp {
         let (hvsc_async_tx, hvsc_async_rx) = channel();
         let (csdb_async_tx, csdb_async_rx) = channel();
         let (seek_tx, seek_rx) = channel();
+        let (sid_load_tx, sid_load_rx) = channel();
         let (update_async_tx, update_async_rx) = channel();
         let hvsc_generation = Arc::new(AtomicU64::new(0));
         let csdb_generation = Arc::new(AtomicU64::new(0));
@@ -1498,7 +1500,7 @@ impl SidcraftApp {
             std::sync::mpsc::sync_channel(crate::viz::CHANNEL_CAPACITY);
         let (viz_clock, viz_cpf) = {
             let mut p = lock_player(&player);
-            p.attach_viz_channel(Some(viz_tx));
+            p.attach_viz_channel(Some(viz_tx.clone()));
             (f64::from(p.clock_hz()), u64::from(p.cycles_per_frame()))
         };
 
@@ -1523,6 +1525,7 @@ impl SidcraftApp {
             note_history: Vec::new(),
             viz_hub: crate::viz::VizHub::new(viz_clock, viz_cpf),
             viz_rx,
+            viz_tx,
             pitch_view: crate::viz::pitch::PitchView::default(),
             heat_view: crate::viz::heatmap::HeatMapView::default(),
             viz_tune_range: None,
@@ -1549,6 +1552,11 @@ impl SidcraftApp {
             seek_rx,
             seek_target: Duration::ZERO,
             seeking: false,
+            sid_load_tx,
+            sid_load_rx,
+            sid_load_generation: 0,
+            sid_load_cancel: Arc::new(AtomicBool::new(true)),
+            repaint_ctx: cc.egui_ctx.clone(),
             current_source: None,
             volume: Arc::clone(&volume_state),
             muted: Arc::clone(&muted_state),
@@ -2072,105 +2080,158 @@ impl SidcraftApp {
         }
     }
 
-    pub fn load_sid_direct(&mut self, sid: SidFile, song: Option<u16>, source: Option<String>) {
-        self.current_source = source;
+    fn cancel_sid_load(&mut self) {
+        self.sid_load_cancel.store(true, Ordering::SeqCst);
+        self.sid_load_generation = self.sid_load_generation.wrapping_add(1);
+    }
+
+    fn stop_for_sid_change(&mut self) {
         self.cancel_seek();
+        self.cancel_sid_load();
+        self.track_gap_until = None;
         self.dj.stop();
+        {
+            let mut player = lock_player(&self.player);
+            if !player.is_paused() {
+                player.toggle_pause();
+            }
+        }
+        self.paused = true;
+    }
+
+    pub fn load_sid_direct(&mut self, sid: SidFile, song: Option<u16>, source: Option<String>) {
+        self.stop_for_sid_change();
+        let generation = self.sid_load_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sid_load_cancel = Arc::clone(&cancel);
         let subsong = song.unwrap_or(sid.start_song);
-        let chip_override = self.chip_models.first().copied();
+        self.set_status(format!("Loading: {}", sid.name));
 
-        let load_res = {
-            let mut p = lock_player(&self.player);
-            if chip_override.is_some() {
-                p.switch_chip_model(0); // sync if needed
-            }
-            // Apply the persisted PAL/NTSC and stereo-pan preferences before the
-            // new tune is loaded, so timer and audio setup use them immediately.
-            p.set_video_standard(self.config.video_standard_override());
-            match self.config.pan_positions(sid.sid_count()) {
-                Some(positions) => p.set_pan_positions(positions),
-                None => p.set_pan_auto(true),
-            }
-            p.load_sid_file(&sid, subsong).map_err(|e| e.to_string())
+        let options = PlayerOptions {
+            video_standard: self.config.video_standard_override(),
+            pan_positions: self.config.pan_positions(sid.sid_count()),
+            pan_from_file: self.config.pan_mode == "auto",
         };
-
-        match load_res {
-            Ok(()) => {
-                if self.ekv_filter {
-                    lock_player(&self.player).set_ekv_filter(true);
-                }
-                self.current_song = subsong;
-                self.total_songs = sid.songs;
-                self.song_elapsed = Duration::ZERO;
-                self.song_resumed_at = Instant::now();
-                self.stil_marquee_started_at = Instant::now();
-                self.paused = false;
-
-                // HVSC Songlengths are keyed by the SID file MD5 (the same lookup
-                // crabsid uses); fall back to the fixed playtime for unknown tunes.
-                let duration = self.hvsc_browser.song_duration(&sid.md5, subsong);
-                self.song_timeout = duration.unwrap_or(self.default_timeout);
-                self.reset_track_fade();
-
-                self.chip_models = lock_player(&self.player).chip_models().to_vec();
-                let sid_count = self.chip_models.len();
-                self.vu_meter = VuMeter::with_voice_count(sid_count * 3);
-                self.voice_scopes = VoiceScopes::with_voice_count(sid_count * 3);
-                self.voice_mutes = vec![false; sid_count * 3];
-                self.spectrum = Spectrum::new();
-                self.spectrogram.clear();
-                self.audio_samples.clear();
-                self.note_history.clear();
-                self.voice_infos.clear();
-                self.filter_infos.clear();
-                self.envelope_states.clear();
-                self.envelope_curves.clear();
-                self.set_status(format!("Playing: {}", sid.name));
-                self.sid_file = sid;
-                self.viz_hub
-                    .pitch
-                    .set_sid_addresses(&self.sid_file.sid_addresses());
-                self.refresh_stil_marquee_text();
-                // Identify the playroutine from the payload the first time a
-                // tune is loaded; the signature table is static.
-                if self.sidid.is_none() {
-                    self.sidid = Some(SidIdDb::load_best(None));
-                }
-                self.active_player_name = self
-                    .sidid
-                    .as_ref()
-                    .and_then(|db| db.identify(&self.sid_file.data));
-                // Remember the play for ratings, play counts and the history.
-                if !self.sid_file.md5.is_empty() {
-                    let path = self.current_source.clone().unwrap_or_default();
-                    let title = self.sid_file.name.clone();
-                    let artist = self.sid_file.author.clone();
-                    self.library.record_play(
-                        &self.sid_file.md5,
-                        &path,
-                        subsong,
-                        &title,
-                        &artist,
-                    );
-                    self.library.save_if_dirty();
-                }
-                self.dj.announce(
-                    &self.sid_file.name,
-                    &self.sid_file.author,
-                    self.song_timeout,
-                );
-                self.export_settings.subsong = subsong;
-                self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
-                self.export_settings.ekv_filter = self.ekv_filter;
-                self.export_settings.voice_mutes = vec![false; sid_count * 3];
+        let tx = self.sid_load_tx.clone();
+        let repaint_ctx = self.repaint_ctx.clone();
+        let sample_rate = self.sample_rate;
+        let sampling_method = self.sampling_method;
+        std::thread::spawn(move || {
+            let result = Player::new_with_options_cancellable(
+                &sid,
+                subsong,
+                sample_rate,
+                None,
+                sampling_method,
+                options,
+                Some(&cancel),
+            );
+            if tx
+                .send(SidLoadMsg {
+                    generation,
+                    sid,
+                    song: subsong,
+                    source,
+                    result,
+                })
+                .is_ok()
+            {
+                repaint_ctx.request_repaint();
             }
-            Err(e) => {
-                self.set_status(format!("Load failed: {e}"));
+        });
+    }
+
+    fn handle_sid_loads(&mut self) {
+        while let Ok(msg) = self.sid_load_rx.try_recv() {
+            if msg.generation != self.sid_load_generation {
+                continue;
+            }
+            self.sid_load_cancel.store(true, Ordering::SeqCst);
+            match msg.result {
+                Ok(mut player) => {
+                    if self.ekv_filter {
+                        player.set_ekv_filter(true);
+                    }
+                    player.attach_viz_channel(Some(self.viz_tx.clone()));
+                    let mut current = lock_player(&self.player);
+                    player.set_viz_generation(current.viz_generation().wrapping_add(1));
+                    *current = player;
+                    drop(current);
+                    self.finish_sid_load(msg.sid, msg.song, msg.source);
+                }
+                Err(PlayerError::Cancelled) => {}
+                Err(error) => {
+                    self.paused = true;
+                    self.set_status(format!("Load failed: {error}"));
+                }
             }
         }
     }
 
+    fn finish_sid_load(&mut self, sid: SidFile, subsong: u16, source: Option<String>) {
+        self.current_source = source;
+        self.current_song = subsong;
+        self.total_songs = sid.songs;
+        self.song_elapsed = Duration::ZERO;
+        self.song_resumed_at = Instant::now();
+        self.stil_marquee_started_at = Instant::now();
+        self.paused = false;
+
+        // HVSC Songlengths are keyed by the SID file MD5 (the same lookup
+        // crabsid uses); fall back to the fixed playtime for unknown tunes.
+        let duration = self.hvsc_browser.song_duration(&sid.md5, subsong);
+        self.song_timeout = duration.unwrap_or(self.default_timeout);
+        self.reset_track_fade();
+
+        self.chip_models = lock_player(&self.player).chip_models().to_vec();
+        let sid_count = self.chip_models.len();
+        self.vu_meter = VuMeter::with_voice_count(sid_count * 3);
+        self.voice_scopes = VoiceScopes::with_voice_count(sid_count * 3);
+        self.voice_mutes = vec![false; sid_count * 3];
+        self.spectrum = Spectrum::new();
+        self.spectrogram.clear();
+        self.audio_samples.clear();
+        self.note_history.clear();
+        self.voice_infos.clear();
+        self.filter_infos.clear();
+        self.envelope_states.clear();
+        self.envelope_curves.clear();
+        self.set_status(format!("Playing: {}", sid.name));
+        self.sid_file = sid;
+        self.viz_hub
+            .pitch
+            .set_sid_addresses(&self.sid_file.sid_addresses());
+        self.refresh_stil_marquee_text();
+        // Identify the playroutine from the payload the first time a tune is
+        // loaded; the signature table is static.
+        if self.sidid.is_none() {
+            self.sidid = Some(SidIdDb::load_best(None));
+        }
+        self.active_player_name = self
+            .sidid
+            .as_ref()
+            .and_then(|db| db.identify(&self.sid_file.data));
+        // Remember the play for ratings, play counts and the history.
+        if !self.sid_file.md5.is_empty() {
+            let path = self.current_source.clone().unwrap_or_default();
+            let title = self.sid_file.name.clone();
+            let artist = self.sid_file.author.clone();
+            self.library
+                .record_play(&self.sid_file.md5, &path, subsong, &title, &artist);
+            self.library.save_if_dirty();
+        }
+        self.dj
+            .announce(&self.sid_file.name, &self.sid_file.author, self.song_timeout);
+        self.export_settings.subsong = subsong;
+        self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
+        self.export_settings.ekv_filter = self.ekv_filter;
+        self.export_settings.voice_mutes = vec![false; sid_count * 3];
+    }
+
     pub fn toggle_pause(&mut self) {
+        if !self.sid_load_cancel.load(Ordering::SeqCst) {
+            return;
+        }
         self.cancel_seek();
         let (now_paused, was_paused) = {
             let mut p = lock_player(&self.player);
@@ -2190,6 +2251,7 @@ impl SidcraftApp {
     }
 
     pub fn stop_playback(&mut self) {
+        self.cancel_sid_load();
         self.cancel_seek();
         self.dj.stop();
         {
@@ -2208,36 +2270,15 @@ impl SidcraftApp {
         if song < 1 || song > self.total_songs {
             return;
         }
-        self.cancel_seek();
-        let success = lock_player(&self.player).load_song(song).is_ok();
-
-        if success {
-            self.current_song = song;
-            self.song_elapsed = Duration::ZERO;
-            self.song_resumed_at = Instant::now();
-            // `load_song` always unpauses the player; keep the UI flag in sync so
-            // Next/Prev starts playing instead of showing 0:00 while muted.
-            self.paused = false;
-            let md5 = &self.sid_file.md5;
-            self.song_timeout = self
-                .hvsc_browser
-                .song_duration(md5, song)
-                .unwrap_or(self.default_timeout);
-            self.reset_track_fade();
-            self.export_settings.subsong = song;
-            self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
-            self.set_status(format!("Subsong: {}/{}", song, self.total_songs));
-            if self.config.resume_last_track
-                && self.config.last_playlist_index == Some(self.selected_playlist_idx)
-            {
-                self.config.last_subsong = Some(song);
-                self.config.save();
-            }
-            self.dj.announce(
-                &self.sid_file.name,
-                &self.sid_file.author,
-                self.song_timeout,
-            );
+        self.current_song = song;
+        let sid = self.sid_file.clone();
+        let source = self.current_source.clone();
+        self.load_sid_direct(sid, Some(song), source);
+        if self.config.resume_last_track
+            && self.config.last_playlist_index == Some(self.selected_playlist_idx)
+        {
+            self.config.last_subsong = Some(song);
+            self.config.save();
         }
     }
 
@@ -2286,12 +2327,13 @@ impl SidcraftApp {
     }
 
     pub fn play_playlist_index(&mut self, idx: usize) {
-        self.track_gap_until = None;
         if idx >= self.playlist.len() {
             return;
         }
+        self.stop_for_sid_change();
         self.selected_playlist_idx = idx;
         let entry = self.playlist.entries[idx].clone();
+        self.set_status(format!("Loading: {}", entry.display_name));
         let mirror = self.hvsc_browser.base_url.clone();
         match entry.load_with_mirror(&mirror) {
             Ok(sid) => {

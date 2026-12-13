@@ -255,6 +255,10 @@ pub struct PlayerOptions {
 pub enum PlayerError {
     /// The init routine never returned before the step limit.
     InitTimeout { steps: u32, address: u16 },
+    /// A newer tune request cancelled this init routine.
+    Cancelled,
+    /// The init routine reached an opcode the CPU emulator cannot execute.
+    InvalidOpcode { address: u16 },
 }
 
 impl fmt::Display for PlayerError {
@@ -265,6 +269,10 @@ impl fmt::Display for PlayerError {
                     f,
                     "SID init routine at ${address:04X} exceeded {steps} steps"
                 )
+            }
+            Self::Cancelled => write!(f, "SID initialization was cancelled"),
+            Self::InvalidOpcode { address } => {
+                write!(f, "Invalid CPU opcode at ${address:04X}")
             }
         }
     }
@@ -312,6 +320,27 @@ impl Player {
         sampling_method: SamplingMethod,
         options: PlayerOptions,
     ) -> PlayerResult<Self> {
+        Self::new_with_options_cancellable(
+            sid_file,
+            song,
+            sample_rate,
+            chip_override,
+            sampling_method,
+            options,
+            None,
+        )
+    }
+
+    /// Creates a player while allowing a caller to cancel a long init routine.
+    pub fn new_with_options_cancellable(
+        sid_file: &SidFile,
+        song: u16,
+        sample_rate: u32,
+        chip_override: Option<ChipModel>,
+        sampling_method: SamplingMethod,
+        options: PlayerOptions,
+        cancel: Option<&AtomicBool>,
+    ) -> PlayerResult<Self> {
         let (clock_hz, cycles_per_frame) = timing_from_file(sid_file, options.video_standard);
         let chip_models = sid_file.preferred_chip_models(chip_override);
         let sid_count = chip_models.len();
@@ -343,6 +372,7 @@ impl Player {
             &mut cpu,
             sid_file.init_address,
             sid_file.is_interrupt_driven(),
+            cancel,
         )?;
 
         let voice_count = chip_models.len() * 3;
@@ -447,6 +477,10 @@ impl Player {
     /// Changes whenever a different tune or song starts.
     pub const fn viz_generation(&self) -> u64 {
         self.viz_generation
+    }
+
+    pub(crate) fn set_viz_generation(&mut self, generation: u64) {
+        self.viz_generation = generation;
     }
 
     /// Inclusive address range occupied by the loaded tune payload, used by the
@@ -1156,6 +1190,7 @@ impl Player {
     }
 
     /// Loads a completely new SID file, replacing the current tune.
+    #[allow(dead_code)] // Kept for in-place reloads and the corresponding tests.
     pub fn load_sid_file(&mut self, sid_file: &SidFile, song: u16) -> PlayerResult<()> {
         (self.clock_hz, self.cycles_per_frame) =
             timing_from_file(sid_file, self.video_standard_override);
@@ -1241,7 +1276,7 @@ impl Player {
         // BASIC ROM space (e.g. Cobra at $F100) execute from RAM, not the stub.
         self.cpu.memory.set_bank_config(self.init_iomap);
         let init_returned =
-            run_init(&mut self.cpu, self.init_address, self.is_interrupt_driven)?;
+            run_init(&mut self.cpu, self.init_address, self.is_interrupt_driven, None)?;
         self.free_running = !init_returned;
 
         // Drive mode is per-song (PSID `speed` is a 32-bit-per-song bitmap), so
@@ -1549,6 +1584,7 @@ fn run_init(
     cpu: &mut CPU<C64Memory, Nmos6502>,
     init_address: u16,
     tolerate_timeout: bool,
+    cancel: Option<&AtomicBool>,
 ) -> PlayerResult<bool> {
     let result = run_routine(
         cpu,
@@ -1557,6 +1593,7 @@ fn run_init(
             steps: 1_000_000,
             address: init_address,
         },
+        cancel,
     );
     match result {
         Ok(()) => Ok(true),
@@ -1571,15 +1608,22 @@ fn run_routine(
     cpu: &mut CPU<C64Memory, Nmos6502>,
     max_steps: u32,
     timeout_err: PlayerError,
+    cancel: Option<&AtomicBool>,
 ) -> PlayerResult<()> {
     let mut steps = 0;
     while steps < max_steps {
+        if steps % 256 == 0 && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(PlayerError::Cancelled);
+        }
         if cpu.registers.program_counter == SENTINEL_PC {
             return Ok(());
         }
         let prev_cycles = cpu.cycles;
         cpu.memory.set_cycle(prev_cycles);
-        cpu.single_step();
+        let address = cpu.registers.program_counter;
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| cpu.single_step())).is_err() {
+            return Err(PlayerError::InvalidOpcode { address });
+        }
         let elapsed = (cpu.cycles - prev_cycles).max(1);
         cpu.memory.tick(elapsed);
         steps += 1;
@@ -1677,6 +1721,24 @@ mod tests {
     /// A do-nothing PSID tune: both init and play are a single RTS at $0800.
     fn frame_psid() -> SidFile {
         synthetic_sid("PSID", 0x0800, 0x0800, vec![RTS_OPCODE])
+    }
+
+    #[test]
+    fn cancelled_rsid_init_returns_without_running_to_timeout() {
+        let sid = synthetic_sid("RSID", 0x0800, 0, vec![0x4C, 0x00, 0x08]);
+        let cancel = AtomicBool::new(true);
+
+        let result = Player::new_with_options_cancellable(
+            &sid,
+            1,
+            44_100,
+            None,
+            SamplingMethod::Fast,
+            PlayerOptions::default(),
+            Some(&cancel),
+        );
+
+        assert!(matches!(result, Err(PlayerError::Cancelled)));
     }
 
     #[test]

@@ -139,6 +139,7 @@ impl eframe::App for SidcraftApp {
 
         self.handle_open_requests(ctx);
         self.handle_dropped_files(ctx);
+        self.handle_sid_loads();
         self.handle_async_hvsc();
         self.handle_csdb_async();
         self.handle_playlist_download_progress();
