@@ -10,7 +10,7 @@ const USAGE = `SidCraft release packager
 Usage:
   bun run createPackage.ts
 
-1. cargo build --release
+1. Build the release binary (macOS builds both Apple targets and combines them)
 2. cd package && bun run build
 
 The packaging project selects the Windows, Linux or macOS builder from the
@@ -66,7 +66,7 @@ function artifactName(version: string): string {
     case "linux":
       return `SidCraft-${version}-linux-${appImageArch()}.AppImage`;
     case "darwin":
-      return `SidCraft-${version}-macos.dmg`;
+      return `SidCraft-${version}-macos-universal.dmg`;
     default:
       throw new Error(`Unsupported platform: ${process.platform}`);
   }
@@ -101,11 +101,14 @@ async function main(): Promise<void> {
 
   const expectedArtifact = artifactName(await readVersion());
 
-  if (!Bun.which("cargo")) {
-    throw new Error("cargo was not found in PATH");
+  if (process.platform !== "darwin") {
+    if (!Bun.which("cargo")) {
+      throw new Error("cargo was not found in PATH");
+    }
+
+    await run("cargo build --release", ["cargo", "build", "--release"], ROOT);
   }
 
-  await run("cargo build --release", ["cargo", "build", "--release"], ROOT);
   await run(
     "cd package && bun run build",
     [process.execPath, "run", "build"],

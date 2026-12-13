@@ -12,7 +12,6 @@ import {
   DIST_DIR,
   REPO_ROOT,
   readVersion,
-  releaseBinary,
 } from "../../config";
 
 const APP_NAME = "SidCraft";
@@ -37,19 +36,64 @@ function ensurePrerequisites(): void {
     throw new Error("The macOS packager only runs on macOS");
   }
 
-  for (const tool of ["sips", "iconutil", "codesign", "hdiutil"]) {
+  for (const tool of [
+    "rustup",
+    "cargo",
+    "lipo",
+    "sips",
+    "iconutil",
+    "codesign",
+    "hdiutil",
+  ]) {
     requireTool(tool);
-  }
-
-  const binary = releaseBinary();
-  if (!existsSync(binary)) {
-    throw new Error(`Release binary not found: ${binary}\nRun: cargo build --release`);
   }
 
   const icon = join(REPO_ROOT, "icon", "sidcraft.png");
   if (!existsSync(icon)) {
     throw new Error(`Application icon not found: ${icon}`);
   }
+}
+
+async function buildUniversalBinary(): Promise<string> {
+  const output = join(DIST_DIR, `${BINARY_NAME}-universal`);
+  const x86Binary = join(
+    REPO_ROOT,
+    "target",
+    "x86_64-apple-darwin",
+    "release",
+    BINARY_NAME,
+  );
+  const armBinary = join(
+    REPO_ROOT,
+    "target",
+    "aarch64-apple-darwin",
+    "release",
+    BINARY_NAME,
+  );
+
+  await $`rustup target add x86_64-apple-darwin aarch64-apple-darwin`
+    .cwd(REPO_ROOT)
+    .quiet();
+  await $`cargo build --release --target x86_64-apple-darwin`
+    .cwd(REPO_ROOT)
+    .quiet();
+  await $`cargo build --release --target aarch64-apple-darwin`
+    .cwd(REPO_ROOT)
+    .quiet();
+
+  rmSync(output, { force: true });
+  await $`lipo -create -output ${output} ${x86Binary} ${armBinary}`
+    .cwd(REPO_ROOT)
+    .quiet();
+  await $`lipo ${output} -verify_arch x86_64`
+    .cwd(REPO_ROOT)
+    .quiet();
+  await $`lipo ${output} -verify_arch arm64`
+    .cwd(REPO_ROOT)
+    .quiet();
+
+  console.log(`Created ${output}`);
+  return output;
 }
 
 function xmlEscape(value: string): string {
@@ -157,12 +201,15 @@ async function generateIcns(source: string, output: string): Promise<void> {
   }
 }
 
-async function buildApp(version: string, sign: boolean): Promise<string> {
+async function buildApp(
+  version: string,
+  sign: boolean,
+  binary: string,
+): Promise<string> {
   const appDir = join(DIST_DIR, `${APP_NAME}.app`);
   const contentsDir = join(appDir, "Contents");
   const macosDir = join(contentsDir, "MacOS");
   const resourcesDir = join(contentsDir, "Resources");
-  const binary = releaseBinary();
   const icon = join(REPO_ROOT, "icon", "sidcraft.png");
   const icns = join(resourcesDir, `${APP_NAME}.icns`);
 
@@ -189,7 +236,7 @@ async function buildApp(version: string, sign: boolean): Promise<string> {
 
 async function buildDmg(appDir: string, version: string): Promise<string> {
   const stage = join(DIST_DIR, ".dmg-stage");
-  const dmg = join(DIST_DIR, `${APP_NAME}-${version}-macos.dmg`);
+  const dmg = join(DIST_DIR, `${APP_NAME}-${version}-macos-universal.dmg`);
 
   rmSync(stage, { recursive: true, force: true });
   rmSync(dmg, { force: true });
@@ -219,7 +266,8 @@ export async function build(options: MacosBuildOptions = {}): Promise<string> {
   mkdirSync(DIST_DIR, { recursive: true });
 
   const version = await readVersion();
-  const appDir = await buildApp(version, sign);
+  const binary = await buildUniversalBinary();
+  const appDir = await buildApp(version, sign, binary);
 
   if (target === "app") {
     if (open) await $`open ${appDir}`.cwd(REPO_ROOT).quiet();

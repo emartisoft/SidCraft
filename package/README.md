@@ -12,8 +12,10 @@ From the repository root:
 bun run createPackage.ts
 ```
 
-That builds `target/release` with Cargo, then runs this project's `build`
-command. The finished archive is written to the repository's `dist/` folder.
+That builds the release binary for the current OS, then runs this project's
+`build` command. On macOS, the packager builds both Apple Silicon and Intel
+targets and combines them into a universal binary. The finished package is
+written to the repository's `dist/` folder.
 
 ## Direct usage
 
@@ -40,7 +42,7 @@ the release binary.
 | --- | --- |
 | Windows | `SidCraft-<version>-windows-x86_64.zip` containing `sidcraft.exe` at the archive root |
 | Linux | `SidCraft-<version>-linux-<arch>.AppImage` (`x86_64` or `aarch64`) |
-| macOS | `SidCraft.app` and `SidCraft-<version>-macos.dmg` |
+| macOS | `dist/sidcraft-universal`, `SidCraft.app` and `SidCraft-<version>-macos-universal.dmg` |
 
 The version is read from the `[package]` section of the root `Cargo.toml`.
 
@@ -72,8 +74,15 @@ and `XDG_CACHE_HOME` are respected.
 ### macOS
 
 - macOS with Xcode Command Line Tools (`sips`, `iconutil`, `codesign`, `hdiutil`)
-- `target/release/sidcraft`
+- Rust toolchain (`rustup`, `cargo`) and `lipo`
+- Rust targets `x86_64-apple-darwin` and `aarch64-apple-darwin` (installed by
+  the packager)
 - `icon/sidcraft.png` (a 1024×1024 source gives the sharpest icon)
+
+The macOS packager builds both release targets, combines them as
+`dist/sidcraft-universal`, and places that universal binary in
+`SidCraft.app/Contents/MacOS/sidcraft`. The DMG filename includes `universal`
+to make its architecture support explicit.
 
 Options:
 
