@@ -828,9 +828,7 @@ impl HvscCollectionFilter {
 
     /// True when `path` belongs to one of the selected collections.
     pub fn matches(self, path: &str) -> bool {
-        let mut segments = path
-            .split(['/', '\\'])
-            .filter(|s| !s.is_empty());
+        let mut segments = path.split(['/', '\\']).filter(|s| !s.is_empty());
         segments.any(|seg| {
             (self.demos && seg.eq_ignore_ascii_case("DEMOS"))
                 || (self.games && seg.eq_ignore_ascii_case("GAMES"))
@@ -880,8 +878,7 @@ fn build_hvsc_search_index(
     songlengths: Option<&SonglengthsDatabase>,
     stil: Option<&StilDatabase>,
 ) -> Vec<(String, String)> {
-    let cap = songlengths.map_or(0, |s| s.paths().len())
-        + stil.map_or(0, |s| s.entries.len() / 2);
+    let cap = songlengths.map_or(0, |s| s.paths().len()) + stil.map_or(0, |s| s.entries.len() / 2);
     let mut index = Vec::with_capacity(cap);
     // Paths already indexed, so STIL entries for them are not added twice.
     let mut covered: HashSet<&str> = HashSet::with_capacity(cap);
@@ -1082,13 +1079,22 @@ impl HvscBrowser {
     /// appear, so both "No Way Out" and "shogoon no way" find
     /// `/MUSICIANS/S/Shogoon/No_Way_Out.sid`. Exact name matches come first.
     pub fn search(&self, query: &str) -> io::Result<Vec<String>> {
+        Ok(self.search_paths(query, Some(100)))
+    }
+
+    /// Searches the full index by path, title, and artist without a result cap.
+    pub fn search_all(&self, query: &str) -> io::Result<Vec<String>> {
+        Ok(self.search_paths(query, None))
+    }
+
+    fn search_paths(&self, query: &str, limit: Option<usize>) -> Vec<String> {
         let tokens: Vec<String> = query
             .split_whitespace()
             .map(normalize_search_text)
             .filter(|token| !token.is_empty())
             .collect();
         if tokens.is_empty() {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         let phrase = tokens.join(" ");
 
@@ -1099,16 +1105,16 @@ impl HvscBrowser {
             .map(|(path, haystack)| (search_score(haystack, &phrase, &tokens), path.as_str()))
             .collect();
         let cmp = |a: &(u32, &str), b: &(u32, &str)| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1));
-        if matches.len() > 100 {
-            matches.select_nth_unstable_by(99, cmp);
-            matches.truncate(100);
+        if let Some(limit) = limit.filter(|limit| matches.len() > *limit) {
+            matches.select_nth_unstable_by(limit - 1, cmp);
+            matches.truncate(limit);
         }
         matches.sort_by(cmp);
 
-        Ok(matches
+        matches
             .into_iter()
             .map(|(_, path)| path.to_string())
-            .collect())
+            .collect()
     }
 
     /// Number of indexed SID paths in the selected collections.
@@ -1442,6 +1448,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn full_search_returns_more_than_the_standard_result_cap() {
+        let mut browser = HvscBrowser::new(DEFAULT_HVSC_URL);
+        browser.search_index = Arc::new(
+            (0..125)
+                .map(|index| {
+                    let path = format!("/MUSICIANS/A/Tune_{index}.sid");
+                    (path.clone(), path.to_ascii_lowercase())
+                })
+                .collect(),
+        );
+
+        assert_eq!(browser.search("tune").unwrap().len(), 100);
+        assert_eq!(browser.search_all("tune").unwrap().len(), 125);
+    }
+
+    #[test]
     fn zero_song_lengths_are_clamped_to_one_second() {
         let mut browser = HvscBrowser::new(DEFAULT_HVSC_URL);
         let mut database = SonglengthsDatabase::default();
@@ -1623,8 +1645,7 @@ mod tests {
 
     #[test]
     fn ppmd_hvsc_archive_extracts_to_a_c64music_root() {
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hvsc_ppmd.7z");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hvsc_ppmd.7z");
         let root = std::env::temp_dir().join(format!(
             "sidcraft-hvsc-ppmd-{}-{}",
             std::process::id(),

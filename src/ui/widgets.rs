@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Emarti
 
 use super::*;
@@ -7,7 +7,8 @@ pub(super) fn mode_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, selected: boo
     let width = text_width(ui, label, &font) + 22.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect.shrink(2.0), CornerRadius::same(6), t.hover);
+        ui.painter()
+            .rect_filled(rect.shrink(2.0), CornerRadius::same(6), t.hover);
     }
     ui.painter().text(
         rect.center() + vec2(0.0, -1.0),
@@ -18,7 +19,10 @@ pub(super) fn mode_tab(ui: &mut egui::Ui, t: &Tokens, label: &str, selected: boo
     );
     if selected {
         ui.painter().rect_filled(
-            Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 2.0), vec2(rect.width() - 16.0, 2.0)),
+            Rect::from_min_size(
+                pos2(rect.left() + 8.0, rect.bottom() - 2.0),
+                vec2(rect.width() - 16.0, 2.0),
+            ),
             CornerRadius::same(1),
             t.accent,
         );
@@ -159,15 +163,10 @@ pub(super) fn transport_button(
         paint_icon(ui.painter(), icon_rect, icon, t.on_accent, 1.8);
     } else {
         if resp.hovered() || resp.is_pointer_button_down_on() {
-            ui.painter().rect_filled(rect, CornerRadius::same(8), t.hover);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), t.hover);
         }
-        paint_icon(
-            ui.painter(),
-            rect.shrink(size * 0.27),
-            icon,
-            t.text,
-            1.6,
-        );
+        paint_icon(ui.painter(), rect.shrink(size * 0.27), icon, t.text, 1.6);
     }
     theme::hand(resp).on_hover_text(tip)
 }
@@ -221,11 +220,7 @@ pub(super) fn search_box(
                     } else {
                         t.border
                     };
-                    let icon_color = if resp.hovered() {
-                        t.text
-                    } else {
-                        t.text_muted
-                    };
+                    let icon_color = if resp.hovered() { t.text } else { t.text_muted };
                     ui.painter().circle_filled(rect.center(), 8.0, bg);
                     paint_icon(
                         ui.painter(),
@@ -266,7 +261,10 @@ pub(super) fn tool_row(
     ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
     paint_icon(
         ui.painter(),
-        Rect::from_min_size(rect.left_center() + vec2(8.0, -(height * 0.22 + 9.0)), vec2(18.0, 18.0)),
+        Rect::from_min_size(
+            rect.left_center() + vec2(8.0, -(height * 0.22 + 9.0)),
+            vec2(18.0, 18.0),
+        ),
         icon,
         if selected { t.accent } else { t.icon },
         1.5,
@@ -369,7 +367,11 @@ pub(super) fn playlist_row(
             ui.painter(),
             Rect::from_center_size(rect.right_center() - vec2(13.0, 0.0), vec2(14.0, 18.0)),
             "grip",
-            if resp.dragged() { t.accent } else { t.text_faint },
+            if resp.dragged() {
+                t.accent
+            } else {
+                t.text_faint
+            },
             1.2,
         );
         if resp.dragged() {
@@ -524,13 +526,8 @@ pub(super) fn secondary_button_with_font(
         Stroke::new(1.0_f32, t.border),
         StrokeKind::Inside,
     );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        font,
-        t.text,
-    );
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, label, font, t.text);
     theme::hand(resp)
 }
 
@@ -539,7 +536,8 @@ pub(super) fn ghost_button(ui: &mut egui::Ui, t: &Tokens, label: &str) -> Respon
     let width = text_width(ui, label, &font) + 16.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
     if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(6), t.hover);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), t.hover);
     }
     ui.painter().text(
         rect.center(),
@@ -584,7 +582,11 @@ pub(super) fn segmented(
                         Align2::CENTER_CENTER,
                         *label,
                         font,
-                        if selected { t.accent_text } else { t.text_muted },
+                        if selected {
+                            t.accent_text
+                        } else {
+                            t.text_muted
+                        },
                     );
                     if theme::hand(resp).clicked() {
                         chosen = Some(i);
@@ -640,7 +642,11 @@ pub(super) fn accent_picker(
                 Align2::LEFT_CENTER,
                 label,
                 font,
-                if selected { t.accent_text } else { t.text_muted },
+                if selected {
+                    t.accent_text
+                } else {
+                    t.text_muted
+                },
             );
             if theme::hand(resp).clicked() {
                 chosen = Some(accent);
@@ -655,7 +661,8 @@ pub(super) fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, color: Color32
     let width = text_width(ui, text, &font) + 14.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, color);
+    ui.painter()
+        .text(rect.center(), Align2::CENTER_CENTER, text, font, color);
 }
 
 pub(super) fn property_row(ui: &mut egui::Ui, t: &Tokens, label: &str, value: &str) {
@@ -740,6 +747,7 @@ pub(super) const ABOUT_ICON: f32 = 88.0;
 pub(super) const ABOUT_GAP: f32 = 16.0;
 pub(super) const ABOUT_HEADER: f32 = 96.0;
 pub(super) const ABOUT_WEBSITE: &str = "https://github.com/emartisoft/SidCraft";
+pub(super) const DONATE_URL: &str = "https://c64kernal.gumroad.com/coffee";
 
 /// About dialog link row: a quiet label on the left and a clickable URL that
 /// hugs the right edge.
@@ -921,9 +929,11 @@ pub(super) fn voice_meters(
                     .font(theme::mono(9.5))
                     .color(tint),
             );
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 10.0), Sense::hover());
             let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
-            ui.painter().rect_filled(track, CornerRadius::same(2), t.pressed);
+            ui.painter()
+                .rect_filled(track, CornerRadius::same(2), t.pressed);
             let fill = Rect::from_min_size(
                 track.min,
                 vec2(track.width() * level.clamp(0.0, 1.0), track.height()),
@@ -941,13 +951,15 @@ pub(super) fn voice_meters(
 }
 
 pub(super) fn seek_bar(ui: &mut egui::Ui, t: &Tokens, fraction: f32) -> Option<f32> {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click_and_drag());
+    let (rect, resp) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click_and_drag());
     let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
     let hovered = resp.hovered() || resp.dragged();
     let preview_id = resp.id.with("seek-preview");
-    let pointer_fraction = ui.ctx().pointer_latest_pos().map(|pos| {
-        ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0)
-    });
+    let pointer_fraction = ui
+        .ctx()
+        .pointer_latest_pos()
+        .map(|pos| ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0));
 
     // While dragging, follow the pointer without seeking; committing on release
     // avoids restarting the emulator on every frame of the drag.
@@ -965,8 +977,11 @@ pub(super) fn seek_bar(ui: &mut egui::Ui, t: &Tokens, fraction: f32) -> Option<f
         }
     }
 
-    ui.painter()
-        .rect_filled(track, CornerRadius::same(2), if hovered { t.pressed } else { t.hover });
+    ui.painter().rect_filled(
+        track,
+        CornerRadius::same(2),
+        if hovered { t.pressed } else { t.hover },
+    );
     let fill_w = track.width() * shown;
     ui.painter().rect_filled(
         Rect::from_min_size(track.min, vec2(fill_w, track.height())),
@@ -974,9 +989,13 @@ pub(super) fn seek_bar(ui: &mut egui::Ui, t: &Tokens, fraction: f32) -> Option<f
         t.accent,
     );
     let knob = pos2(track.left() + fill_w, track.center().y);
-    ui.painter().circle_filled(knob, if hovered { 6.0 } else { 5.0 }, t.accent);
     ui.painter()
-        .circle_stroke(knob, if hovered { 6.0 } else { 5.0 }, Stroke::new(1.5_f32, t.card));
+        .circle_filled(knob, if hovered { 6.0 } else { 5.0 }, t.accent);
+    ui.painter().circle_stroke(
+        knob,
+        if hovered { 6.0 } else { 5.0 },
+        Stroke::new(1.5_f32, t.card),
+    );
 
     if resp.clicked() {
         return pointer_fraction;
@@ -991,13 +1010,13 @@ pub(super) fn seek_bar(ui: &mut egui::Ui, t: &Tokens, fraction: f32) -> Option<f
 }
 
 pub(super) fn volume_bar(ui: &mut egui::Ui, t: &Tokens, fraction: f32, width: f32) -> Option<f32> {
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(width, 20.0), Sense::click_and_drag());
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click_and_drag());
     let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
     let hovered = resp.hovered() || resp.dragged();
-    let pointer_fraction = ui.ctx().pointer_latest_pos().map(|pos| {
-        ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0)
-    });
+    let pointer_fraction = ui
+        .ctx()
+        .pointer_latest_pos()
+        .map(|pos| ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0));
 
     // While dragging, follow the pointer directly so the knob moves live and
     // the caller can apply the new gain every frame.
@@ -1007,8 +1026,11 @@ pub(super) fn volume_bar(ui: &mut egui::Ui, t: &Tokens, fraction: f32, width: f3
         fraction.clamp(0.0, 1.0)
     };
 
-    ui.painter()
-        .rect_filled(track, CornerRadius::same(2), if hovered { t.pressed } else { t.hover });
+    ui.painter().rect_filled(
+        track,
+        CornerRadius::same(2),
+        if hovered { t.pressed } else { t.hover },
+    );
     let fill_w = track.width() * shown;
     ui.painter().rect_filled(
         Rect::from_min_size(track.min, vec2(fill_w, track.height())),
@@ -1016,9 +1038,13 @@ pub(super) fn volume_bar(ui: &mut egui::Ui, t: &Tokens, fraction: f32, width: f3
         t.accent,
     );
     let knob = pos2(track.left() + fill_w, track.center().y);
-    ui.painter().circle_filled(knob, if hovered { 6.0 } else { 5.0 }, t.accent);
     ui.painter()
-        .circle_stroke(knob, if hovered { 6.0 } else { 5.0 }, Stroke::new(1.5_f32, t.card));
+        .circle_filled(knob, if hovered { 6.0 } else { 5.0 }, t.accent);
+    ui.painter().circle_stroke(
+        knob,
+        if hovered { 6.0 } else { 5.0 },
+        Stroke::new(1.5_f32, t.card),
+    );
 
     if hovered {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -1063,7 +1089,11 @@ pub(super) fn format_duration(duration: Duration) -> String {
 }
 
 pub(super) fn text_width(ui: &egui::Ui, text: &str, font: &FontId) -> f32 {
-    ui.fonts(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x)
+    ui.fonts(|f| {
+        f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE)
+            .size()
+            .x
+    })
 }
 
 pub(super) fn paint_text_elided(
@@ -1086,4 +1116,3 @@ pub(super) fn paint_text_elided(
     let pos = align.anchor_size(anchor, galley.size()).min;
     ui.painter().galley(pos, galley, color);
 }
-

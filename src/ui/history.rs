@@ -14,7 +14,6 @@ impl SidcraftApp {
     pub(super) fn history_view(&mut self, ui: &mut egui::Ui) {
         let t = Tokens::get(ui.ctx());
         let mut clear_history = false;
-        let mut save_rated = false;
         let mut play_index = None;
         let mut remove_entry: Option<(String, u16)> = None;
         let mut rate_entry: Option<(String, u8)> = None;
@@ -41,9 +40,6 @@ impl SidcraftApp {
                                     && secondary_button(ui, &t, "Clear history").clicked()
                                 {
                                     clear_history = true;
-                                }
-                                if secondary_button(ui, &t, "Save rated playlist").clicked() {
-                                    save_rated = true;
                                 }
                             });
                         });
@@ -116,23 +112,27 @@ impl SidcraftApp {
                                                 );
                                             },
                                         );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if let Some(stars) = rating_stars(ui, &t, stars) {
-                                                rate_entry = Some((entry.md5.clone(), stars));
-                                            }
-                                            if icon_button(
-                                                ui,
-                                                &t,
-                                                "trash",
-                                                26.0,
-                                                false,
-                                                "Remove from history",
-                                            )
-                                            .clicked()
-                                            {
-                                                remove_entry = Some((entry.md5.clone(), entry.subsong));
-                                            }
-                                        });
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if let Some(stars) = rating_stars(ui, &t, stars) {
+                                                    rate_entry = Some((entry.md5.clone(), stars));
+                                                }
+                                                if icon_button(
+                                                    ui,
+                                                    &t,
+                                                    "trash",
+                                                    26.0,
+                                                    false,
+                                                    "Remove from history",
+                                                )
+                                                .clicked()
+                                                {
+                                                    remove_entry =
+                                                        Some((entry.md5.clone(), entry.subsong));
+                                                }
+                                            },
+                                        );
                                     });
                                 })
                                 .response;
@@ -150,9 +150,6 @@ impl SidcraftApp {
         if clear_history {
             self.library.clear_history();
             self.library.save_if_dirty();
-        }
-        if save_rated {
-            self.sync_rated_playlist();
         }
         if let Some((md5, stars)) = rate_entry {
             self.library.set_rating(&md5, stars);

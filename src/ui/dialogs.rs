@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Emarti
 
 use super::*;
@@ -7,74 +7,106 @@ impl SidcraftApp {
         let t = Tokens::get(ctx);
         let mut open = self.show_new_playlist;
         let mut submit = false;
+        let from_hvsc_results = self.new_playlist_from_hvsc_results;
 
-        egui::Window::new("New playlist")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .frame(
-                egui::Frame::NONE
-                    .fill(t.panel)
-                    .stroke(Stroke::new(1.0_f32, t.border))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(20)),
-            )
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.set_width(320.0);
+        egui::Window::new(if from_hvsc_results {
+            "Create playlist from search results"
+        } else {
+            "New playlist"
+        })
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .frame(
+            egui::Frame::NONE
+                .fill(t.panel)
+                .stroke(Stroke::new(1.0_f32, t.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(20)),
+        )
+        .open(&mut open)
+        .show(ctx, |ui| {
+            ui.set_width(320.0);
+            ui.label(
+                RichText::new(if from_hvsc_results {
+                    "Save all search results as a playlist"
+                } else {
+                    "Create a playlist"
+                })
+                .font(theme::semibold(16.0))
+                .color(t.text),
+            );
+            ui.label(
+                RichText::new(if from_hvsc_results {
+                    "Every result is saved in your playlist library and becomes active."
+                } else {
+                    "The new list is saved in your playlist library and becomes active."
+                })
+                .font(theme::regular(11.5))
+                .color(t.text_muted),
+            );
+            ui.add_space(10.0);
+
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.new_playlist_name)
+                    .hint_text("Playlist name")
+                    .desired_width(f32::INFINITY)
+                    .font(theme::regular(13.0)),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+
+            if let Some(err) = &self.new_playlist_error {
+                ui.add_space(6.0);
                 ui.label(
-                    RichText::new("Create a playlist")
-                        .font(theme::semibold(16.0))
-                        .color(t.text),
-                );
-                ui.label(
-                    RichText::new("The new list is saved in your playlist library and becomes active.")
+                    RichText::new(err)
                         .font(theme::regular(11.5))
-                        .color(t.text_muted),
+                        .color(t.accent_text),
                 );
-                ui.add_space(10.0);
+            }
 
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.new_playlist_name)
-                        .hint_text("Playlist name")
-                        .desired_width(f32::INFINITY)
-                        .font(theme::regular(13.0)),
-                );
-                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let can_create = !self.new_playlist_name.trim().is_empty();
+                if primary_button(
+                    ui,
+                    &t,
+                    if from_hvsc_results {
+                        "Create playlist"
+                    } else {
+                        "Create"
+                    },
+                )
+                .clicked()
+                    && can_create
+                {
                     submit = true;
                 }
-
-                if let Some(err) = &self.new_playlist_error {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(err)
-                            .font(theme::regular(11.5))
-                            .color(t.accent_text),
-                    );
+                if secondary_button(ui, &t, "Cancel").clicked() {
+                    self.show_new_playlist = false;
+                    self.new_playlist_from_hvsc_results = false;
                 }
-
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let can_create = !self.new_playlist_name.trim().is_empty();
-                    if primary_button(ui, &t, "Create").clicked() && can_create {
-                        submit = true;
-                    }
-                    if secondary_button(ui, &t, "Cancel").clicked() {
-                        self.show_new_playlist = false;
-                    }
-                });
             });
+        });
 
         if submit {
             let name = self.new_playlist_name.clone();
-            if self.create_playlist(&name) {
+            let created = if from_hvsc_results {
+                self.create_hvsc_results_playlist(&name)
+            } else {
+                self.create_playlist(&name)
+            };
+            if created {
                 self.show_new_playlist = false;
                 self.new_playlist_name.clear();
                 self.new_playlist_error = None;
+                self.new_playlist_from_hvsc_results = false;
             }
         }
         if !open {
             self.show_new_playlist = false;
+            self.new_playlist_from_hvsc_results = false;
         }
     }
 
@@ -331,9 +363,7 @@ impl SidcraftApp {
                 Some(name) => {
                     format!("Remove “{name}” from playlist “{playlist_name}”?")
                 }
-                None => format!(
-                    "Remove the selected track from playlist “{playlist_name}”?"
-                ),
+                None => format!("Remove the selected track from playlist “{playlist_name}”?"),
             },
             ConfirmAction::ClearTracks => format!(
                 "Remove all {} tracks from playlist “{playlist_name}”? This cannot be undone.",
@@ -669,7 +699,7 @@ impl SidcraftApp {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.set_max_width(420.0);
-				ui.set_max_height(120.0);
+                ui.set_max_height(120.0);
                 match &job {
                     ExportJob::Running {
                         total,
@@ -793,9 +823,7 @@ impl SidcraftApp {
                 }
             });
 
-        if cancel_requested
-            && let ExportJob::Running { cancel, .. } = &self.export_job
-        {
+        if cancel_requested && let ExportJob::Running { cancel, .. } = &self.export_job {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(dir) = open_folder
@@ -1389,6 +1417,9 @@ impl SidcraftApp {
                     if clicked {
                         self.start_update_check(true);
                     }
+                    if secondary_button(ui, &t, "Donate").clicked() {
+                        open_url(DONATE_URL);
+                    }
                     if busy {
                         ui.spinner();
                     }
@@ -1504,9 +1535,7 @@ impl SidcraftApp {
                             ui.add_space(8.0);
                         }
                         ui.horizontal(|ui| {
-                            if can_download
-                                && primary_button(ui, &t, "Download").clicked()
-                            {
+                            if can_download && primary_button(ui, &t, "Download").clicked() {
                                 self.start_update_download();
                             }
                             if !can_download {
@@ -1522,11 +1551,9 @@ impl SidcraftApp {
                         });
                     }
                     UpdatePhase::Downloading { received, total } => {
-                        let fraction = total
-                            .filter(|total| *total > 0)
-                            .map_or(0.0, |total| {
-                                (received as f32 / total as f32).clamp(0.0, 1.0)
-                            });
+                        let fraction = total.filter(|total| *total > 0).map_or(0.0, |total| {
+                            (received as f32 / total as f32).clamp(0.0, 1.0)
+                        });
                         ui.add(
                             egui::ProgressBar::new(fraction)
                                 .show_percentage()
@@ -1539,10 +1566,7 @@ impl SidcraftApp {
                                 crate::update::format_size(received),
                                 crate::update::format_size(total)
                             ),
-                            None => format!(
-                                "{} downloaded",
-                                crate::update::format_size(received)
-                            ),
+                            None => format!("{} downloaded", crate::update::format_size(received)),
                         };
                         ui.label(
                             RichText::new(line)
@@ -1679,6 +1703,4 @@ impl SidcraftApp {
             self.show_update_dialog = false;
         }
     }
-
 }
-

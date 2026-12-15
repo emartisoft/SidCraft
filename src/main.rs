@@ -32,23 +32,22 @@ use engine::hvsc::{
     normalize_mirror_location,
 };
 use engine::library::Library;
+use engine::player::{
+    FilterInfo, NoteSample, Player, PlayerError, PlayerOptions, SamplingMethod, SharedPlayer,
+    VoiceInfo, lock_player, try_lock_player,
+};
+use engine::playlist::{self, Playlist, extract_filename};
+use engine::sid_file::SidFile;
 use engine::sid_meta::{SidMeta, SidMetaIndex};
 use engine::sidid::SidIdDb;
 use rand::seq::SliceRandom;
-use engine::player::{
-    FilterInfo, NoteSample, Player, PlayerError, PlayerOptions, SamplingMethod, SharedPlayer,
-    VoiceInfo,
-    lock_player, try_lock_player,
-};
-use engine::playlist::{self, extract_filename, Playlist};
-use engine::sid_file::SidFile;
 use residfp::ChipModel;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 use update::ReleaseInfo;
 use visuals::{Spectrogram, Spectrum, VoiceScopes, VuMeter};
@@ -454,7 +453,8 @@ pub struct StilCommentDialog {
 
 /// State behind the "Releases Using This SID" dialog.
 #[derive(Clone, Debug)]
-pub struct CsdbReleasesDialog {    /// HVSC path sent to CSDb, e.g. `/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid`.
+pub struct CsdbReleasesDialog {
+    /// HVSC path sent to CSDb, e.g. `/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid`.
     pub sid_path: String,
     pub releases: Vec<SidRelease>,
     pub loading: bool,
@@ -824,10 +824,7 @@ fn sid_source_is_from_hvsc_mirror(source: Option<&str>, mirror_location: &str) -
     if source.starts_with("http://") || source.starts_with("https://") {
         return true;
     }
-    let has_windows_drive = source
-        .as_bytes()
-        .get(1)
-        .is_some_and(|byte| *byte == b':')
+    let has_windows_drive = source.as_bytes().get(1).is_some_and(|byte| *byte == b':')
         && source
             .as_bytes()
             .get(2)
@@ -989,6 +986,7 @@ pub struct SidcraftApp {
     pub show_new_playlist: bool,
     pub new_playlist_name: String,
     new_playlist_error: Option<String>,
+    new_playlist_from_hvsc_results: bool,
     pub show_rename_playlist: bool,
     pub rename_playlist_name: String,
     rename_playlist_error: Option<String>,
@@ -1015,6 +1013,9 @@ pub struct SidcraftApp {
     hvsc_search_query: String,
     hvsc_search_results: Vec<String>,
     hvsc_search_selected: usize,
+    hvsc_advanced_search: bool,
+    hvsc_advanced_search_completed: bool,
+    hvsc_search_error: Option<String>,
     hvsc_loading: bool,
     hvsc_async_tx: Sender<HvscAsyncMsg>,
     hvsc_async_rx: Receiver<HvscAsyncMsg>,
@@ -1245,7 +1246,11 @@ fn startup_playlist_tune(
         .last_playlist_index
         .filter(|index| *index < playlist.len())
         .unwrap_or(0);
-    let Some(entry) = playlist.entries.get(index).or_else(|| playlist.entries.first()) else {
+    let Some(entry) = playlist
+        .entries
+        .get(index)
+        .or_else(|| playlist.entries.first())
+    else {
         return (SidFile::silent(), 1, None);
     };
     match entry.load_with_mirror(mirror_location) {
@@ -1496,8 +1501,7 @@ impl SidcraftApp {
         // Visualiser write channel. It is bounded and the emulation thread only
         // ever uses `try_send`, so a slow UI can drop events but never stall
         // the audio callback.
-        let (viz_tx, viz_rx) =
-            std::sync::mpsc::sync_channel(crate::viz::CHANNEL_CAPACITY);
+        let (viz_tx, viz_rx) = std::sync::mpsc::sync_channel(crate::viz::CHANNEL_CAPACITY);
         let (viz_clock, viz_cpf) = {
             let mut p = lock_player(&player);
             p.attach_viz_channel(Some(viz_tx.clone()));
@@ -1574,6 +1578,7 @@ impl SidcraftApp {
             show_new_playlist: false,
             new_playlist_name: String::new(),
             new_playlist_error: None,
+            new_playlist_from_hvsc_results: false,
             show_rename_playlist: false,
             rename_playlist_name: String::new(),
             rename_playlist_error: None,
@@ -1590,6 +1595,9 @@ impl SidcraftApp {
             hvsc_search_query: String::new(),
             hvsc_search_results: Vec::new(),
             hvsc_search_selected: 0,
+            hvsc_advanced_search: false,
+            hvsc_advanced_search_completed: false,
+            hvsc_search_error: None,
             hvsc_loading: true,
             hvsc_async_tx,
             hvsc_async_rx,
@@ -1714,14 +1722,18 @@ impl SidcraftApp {
         #[cfg(target_os = "windows")]
         {
             let hwnd = app.window_handle.as_ref().and_then(|h| match h {
-                raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+                raw_window_handle::RawWindowHandle::Win32(h) => {
+                    Some(h.hwnd.get() as *mut std::ffi::c_void)
+                }
                 _ => None,
             });
-            app.media_session.attach(hwnd, app.player_handle.cmd_tx.clone());
+            app.media_session
+                .attach(hwnd, app.player_handle.cmd_tx.clone());
         }
         #[cfg(not(target_os = "windows"))]
         {
-            app.media_session.attach(None, app.player_handle.cmd_tx.clone());
+            app.media_session
+                .attach(None, app.player_handle.cmd_tx.clone());
         }
         if let Some(error) = startup_error {
             app.set_status(error);
@@ -1978,20 +1990,14 @@ impl SidcraftApp {
         self.hvsc_download = HvscDownloadProgress::Resolving {
             source: base_url.clone(),
         };
-        self.set_status(format!(
-            "Preparing HVSC download in {}…",
-            folder.display()
-        ));
+        self.set_status(format!("Preparing HVSC download in {}…", folder.display()));
 
         std::thread::spawn(move || {
-            if let Err(error) = engine::hvsc::download_hvsc(
-                &base_url,
-                fallback_release,
-                &folder,
-                |event| {
+            if let Err(error) =
+                engine::hvsc::download_hvsc(&base_url, fallback_release, &folder, |event| {
                     let _ = tx.send(event);
-                },
-            ) {
+                })
+            {
                 let _ = tx.send(HvscDownloadProgress::Error(error));
             }
         });
@@ -2008,10 +2014,7 @@ impl SidcraftApp {
             .map(|mirror| mirror.id)
         {
             self.select_hvsc_mirror(id);
-            self.set_status(format!(
-                "Using HVSC #{release} from {}",
-                root.display()
-            ));
+            self.set_status(format!("Using HVSC #{release} from {}", root.display()));
             return;
         }
 
@@ -2030,10 +2033,7 @@ impl SidcraftApp {
         });
         self.config.active_hvsc_mirror = id;
         self.apply_hvsc_mirror();
-        self.set_status(format!(
-            "HVSC #{release} downloaded to {}",
-            root.display()
-        ));
+        self.set_status(format!("HVSC #{release} downloaded to {}", root.display()));
     }
 
     /// Drains HVSC download events and registers the extracted collection.
@@ -2220,8 +2220,11 @@ impl SidcraftApp {
                 .record_play(&self.sid_file.md5, &path, subsong, &title, &artist);
             self.library.save_if_dirty();
         }
-        self.dj
-            .announce(&self.sid_file.name, &self.sid_file.author, self.song_timeout);
+        self.dj.announce(
+            &self.sid_file.name,
+            &self.sid_file.author,
+            self.song_timeout,
+        );
         self.export_settings.subsong = subsong;
         self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
         self.export_settings.ekv_filter = self.ekv_filter;
@@ -2575,8 +2578,11 @@ impl SidcraftApp {
                     .any(|(a, b)| *a != playlist::playlist_display_name(b))
             {
                 snap.playlists.clear();
-                snap.playlists
-                    .extend(playlist_files.iter().map(|p| playlist::playlist_display_name(p)));
+                snap.playlists.extend(
+                    playlist_files
+                        .iter()
+                        .map(|p| playlist::playlist_display_name(p)),
+                );
             }
         });
     }
@@ -3060,6 +3066,71 @@ impl SidcraftApp {
         true
     }
 
+    /// Creates and activates a playlist containing every current HVSC search
+    /// result.
+    pub fn create_hvsc_results_playlist(&mut self, name: &str) -> bool {
+        self.new_playlist_error = None;
+        if name.trim().is_empty() {
+            let message = "Enter a name for the playlist.".to_string();
+            self.new_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
+        if self.hvsc_search_results.is_empty() {
+            let message = "There are no HVSC search results to save.".to_string();
+            self.new_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
+        if playlist::is_protected_playlist_name(name) {
+            let message = "This playlist name is reserved and cannot be used.".to_string();
+            self.new_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
+        let path = playlist::new_playlist_path(name);
+        if path.exists() {
+            let message = format!(
+                "A playlist named “{}” already exists",
+                playlist::playlist_display_name(&path)
+            );
+            self.new_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
+        if let Err(error) = fs::create_dir_all(playlist::playlists_dir()) {
+            let message = format!("Could not create playlist folder: {error}");
+            self.new_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
+
+        let mut list = Playlist::empty();
+        for result in &self.hvsc_search_results {
+            list.add(&self.hvsc_browser.resource_url(result), None);
+        }
+        if let Err(error) = list.save(&path) {
+            let message = format!("Could not save search results playlist: {error}");
+            self.new_playlist_error = Some(message.clone());
+            self.set_status(message);
+            return false;
+        }
+
+        let created = list.len();
+        self.playlist = list;
+        self.playlist_revision = self.playlist_revision.wrapping_add(1);
+        self.playlist_path = path;
+        self.selected_playlist_idx = 0;
+        self.reset_playlist_search();
+        self.refresh_playlist_files();
+        self.sync_config();
+        self.set_status(format!(
+            "Created playlist “{}” — {created} tracks",
+            playlist::playlist_display_name(&self.playlist_path)
+        ));
+        true
+    }
+
     /// Builds a playlist from randomly sampled HVSC paths and activates it
     /// without interrupting the current playback.
     pub fn create_random_playlist(&mut self) {
@@ -3093,8 +3164,11 @@ impl SidcraftApp {
                 return;
             }
         };
-        let wants_headers =
-            year.is_some() || self.random_chip_filter != 0 || psid_only || rsid_only || self.random_video != 0;
+        let wants_headers = year.is_some()
+            || self.random_chip_filter != 0
+            || psid_only
+            || rsid_only
+            || self.random_video != 0;
         if wants_headers && !self.has_local_hvsc() {
             self.fail_random_list(
                 "Year, chip count, PSID/RSID and PAL/NTSC filters need a local HVSC folder. \
@@ -3235,10 +3309,7 @@ impl SidcraftApp {
     /// Whether the playing tune can be downloaded again from a remote mirror.
     /// Local-folder playback must hide the download buttons.
     pub fn can_download_current_sid(&self) -> bool {
-        sid_source_is_from_hvsc_mirror(
-            self.current_source.as_deref(),
-            &self.hvsc_browser.base_url,
-        )
+        sid_source_is_from_hvsc_mirror(self.current_source.as_deref(), &self.hvsc_browser.base_url)
     }
 
     /// Whether the selected playlist entry can be fetched from a remote mirror.
@@ -3270,7 +3341,12 @@ impl SidcraftApp {
 
     /// Saves the selected playlist entry's SID file.
     pub fn download_selected_playlist_sid(&mut self) {
-        let Some(entry) = self.playlist.entries.get(self.selected_playlist_idx).cloned() else {
+        let Some(entry) = self
+            .playlist
+            .entries
+            .get(self.selected_playlist_idx)
+            .cloned()
+        else {
             self.set_status("Select a track to download");
             return;
         };
@@ -3280,7 +3356,10 @@ impl SidcraftApp {
     /// Downloads every SID file of the active playlist into a folder chosen by
     /// the user. Progress is reported on a channel and shown in a dialog.
     pub fn download_all_playlist_sids(&mut self) {
-        if matches!(self.playlist_download, PlaylistDownloadProgress::Running { .. }) {
+        if matches!(
+            self.playlist_download,
+            PlaylistDownloadProgress::Running { .. }
+        ) {
             return;
         }
         if self.playlist.is_empty() {
@@ -3366,7 +3445,9 @@ impl SidcraftApp {
                         failed,
                     };
                 }
-                Ok(PlaylistDownloadMsg::Finished { total, failed }) => finished = Some((total, failed)),
+                Ok(PlaylistDownloadMsg::Finished { total, failed }) => {
+                    finished = Some((total, failed))
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     disconnected = true;
@@ -3689,8 +3770,7 @@ impl SidcraftApp {
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(playlist::playlists_dir);
-        let new_path =
-            parent.join(format!("{}.m3u", playlist::sanitize_playlist_name(name)));
+        let new_path = parent.join(format!("{}.m3u", playlist::sanitize_playlist_name(name)));
         if new_path == self.playlist_path {
             return true;
         }
@@ -3731,7 +3811,9 @@ impl SidcraftApp {
         // macOS has no `xdg-open`: Finder is launched through `/usr/bin/open`.
         // Windows uses Explorer, and other desktops use the freedesktop helper.
         #[cfg(target_os = "macos")]
-        let result = std::process::Command::new("/usr/bin/open").arg(&dir).spawn();
+        let result = std::process::Command::new("/usr/bin/open")
+            .arg(&dir)
+            .spawn();
         #[cfg(windows)]
         let result = std::process::Command::new("explorer").arg(&dir).spawn();
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -3873,6 +3955,8 @@ impl SidcraftApp {
         if query.is_empty() {
             return;
         }
+        self.hvsc_search_error = None;
+        self.hvsc_advanced_search_completed = false;
         self.hvsc_loading = true;
         self.hvsc_search_results.clear();
         let tx = self.hvsc_async_tx.clone();
@@ -3893,6 +3977,98 @@ impl SidcraftApp {
                 });
             }
         });
+    }
+
+    /// Filters the loaded HVSC index with the same collection and header
+    /// criteria used by Random List, without limiting the result count.
+    pub fn start_hvsc_advanced_search(&mut self) {
+        self.hvsc_search_error = None;
+        self.hvsc_advanced_search_completed = false;
+        self.hvsc_search_results.clear();
+        self.hvsc_search_selected = 0;
+        self.hvsc_loading = false;
+
+        if !self.random_collections.any() {
+            self.hvsc_search_error =
+                Some("Select at least one collection: Demos, Games or Musicians.".into());
+            self.set_status("Advanced search needs at least one collection.");
+            return;
+        }
+
+        let psid_only = self.random_format_psid && !self.random_format_rsid;
+        let rsid_only = self.random_format_rsid && !self.random_format_psid;
+        let year = match parse_year_range(&self.random_year) {
+            Ok(year) => year,
+            Err(message) => {
+                self.hvsc_search_error = Some(message.clone());
+                self.set_status(message);
+                return;
+            }
+        };
+        let wants_headers = year.is_some()
+            || self.random_chip_filter != 0
+            || psid_only
+            || rsid_only
+            || self.random_video != 0;
+        if wants_headers && !self.has_local_hvsc() {
+            let message = "Year, chip count, PSID/RSID and PAL/NTSC filters need a local HVSC folder. \
+                           Pick one in Settings, or clear those filters.";
+            self.hvsc_search_error = Some(message.into());
+            self.set_status(message);
+            return;
+        }
+        if wants_headers {
+            self.random_list_error = None;
+            self.ensure_sid_meta_index();
+            if self.sid_meta_index.is_none() {
+                let message = self
+                    .random_list_error
+                    .clone()
+                    .unwrap_or_else(|| "Could not load local HVSC header metadata.".into());
+                self.hvsc_search_error = Some(message.clone());
+                self.set_status(message);
+                return;
+            }
+        }
+
+        let query = self.hvsc_search_query.trim();
+        let candidates = if query.is_empty() {
+            self.hvsc_browser.paths_in(self.random_collections)
+        } else {
+            match self.hvsc_browser.search_all(query) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    let message = format!("Could not search the HVSC index: {error}");
+                    self.hvsc_search_error = Some(message.clone());
+                    self.set_status(message);
+                    return;
+                }
+            }
+        };
+        let meta_index = self.sid_meta_index.clone();
+        self.hvsc_search_results = candidates
+            .into_iter()
+            .filter(|path| self.random_collections.matches(path))
+            .filter(|path| {
+                let meta = meta_index.as_ref().and_then(|index| index.get(path));
+                random_path_matches(
+                    path,
+                    meta,
+                    &self.random_composer,
+                    year,
+                    self.random_chip_filter,
+                    psid_only,
+                    rsid_only,
+                    self.random_video,
+                )
+            })
+            .collect();
+        self.hvsc_advanced_search_completed = true;
+        self.hvsc_loading = false;
+        self.set_status(format!(
+            "Found {} tunes matching the advanced search",
+            self.hvsc_search_results.len()
+        ));
     }
 
     pub fn hvsc_go_up(&mut self) {
@@ -4271,9 +4447,15 @@ impl SidcraftApp {
         let tx = self.update_async_tx.clone();
         std::thread::spawn(move || {
             let progress_tx = tx.clone();
-            let result = update::download(&url, digest.as_deref(), &dest, &cancel, |received, total| {
-                let _ = progress_tx.send(UpdateAsyncMsg::Progress { received, total });
-            });
+            let result = update::download(
+                &url,
+                digest.as_deref(),
+                &dest,
+                &cancel,
+                |received, total| {
+                    let _ = progress_tx.send(UpdateAsyncMsg::Progress { received, total });
+                },
+            );
             match result {
                 Ok(()) => {
                     let _ = tx.send(UpdateAsyncMsg::Downloaded {
@@ -4305,16 +4487,12 @@ impl SidcraftApp {
         while let Ok(msg) = self.update_async_rx.try_recv() {
             match msg {
                 UpdateAsyncMsg::Checked(Ok(Some(release))) => {
-                    let newer =
-                        update::is_newer(&release.version, env!("CARGO_PKG_VERSION"));
+                    let newer = update::is_newer(&release.version, env!("CARGO_PKG_VERSION"));
                     self.update_release = Some(release.clone());
                     if newer {
                         self.update_phase = UpdatePhase::Available;
                         self.show_update_dialog = true;
-                        self.set_status(format!(
-                            "SidCraft {} is available",
-                            release.version
-                        ));
+                        self.set_status(format!("SidCraft {} is available", release.version));
                     } else {
                         self.update_phase = UpdatePhase::UpToDate;
                         if self.update_manual {
@@ -4340,8 +4518,7 @@ impl SidcraftApp {
                 }
                 UpdateAsyncMsg::Progress { received, total } => {
                     if matches!(self.update_phase, UpdatePhase::Downloading { .. }) {
-                        self.update_phase =
-                            UpdatePhase::Downloading { received, total };
+                        self.update_phase = UpdatePhase::Downloading { received, total };
                     }
                 }
                 UpdateAsyncMsg::Downloaded { release, path } => {
@@ -4381,9 +4558,7 @@ impl SidcraftApp {
     pub fn update_busy(&self) -> bool {
         matches!(
             self.update_phase,
-            UpdatePhase::Checking
-                | UpdatePhase::Downloading { .. }
-                | UpdatePhase::Cancelling
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Cancelling
         )
     }
 
@@ -4397,8 +4572,7 @@ impl SidcraftApp {
                 .as_ref()
                 .map(|release| format!("SidCraft {} is available.", release.version)),
             UpdatePhase::Downloading { received, total } => {
-                let mut line =
-                    format!("Downloading update… {}", update::format_size(*received));
+                let mut line = format!("Downloading update… {}", update::format_size(*received));
                 if let Some(total) = total {
                     line.push_str(&format!(" of {}", update::format_size(*total)));
                 }
@@ -4663,7 +4837,11 @@ impl SidcraftApp {
                     self.config.mini_width = Some(w);
                     changed = true;
                 }
-                if self.config.mini_height.map_or(true, |v| (v - h).abs() > 0.5) {
+                if self
+                    .config
+                    .mini_height
+                    .map_or(true, |v| (v - h).abs() > 0.5)
+                {
                     self.config.mini_height = Some(h);
                     changed = true;
                 }
@@ -4910,11 +5088,8 @@ impl SidcraftApp {
     /// Asks for an output file and starts a one-track export.
     fn start_single_export(&mut self, sid: SidFile, subsong: u16, label: String) {
         let ext = self.export_settings.format.extension();
-        let suggested = engine::export::suggested_filename(
-            &sid,
-            subsong,
-            self.export_settings.format,
-        );
+        let suggested =
+            engine::export::suggested_filename(&sid, subsong, self.export_settings.format);
         let dialog = rfd::FileDialog::new()
             .add_filter(self.export_settings.format.label(), &[ext])
             .set_file_name(&suggested);
@@ -5052,7 +5227,15 @@ impl SidcraftApp {
         };
 
         std::thread::spawn(move || {
-            run_export_job(tracks, settings, browser, destination, tx, cancel, per_track_duration);
+            run_export_job(
+                tracks,
+                settings,
+                browser,
+                destination,
+                tx,
+                cancel,
+                per_track_duration,
+            );
         });
     }
 
@@ -5175,7 +5358,11 @@ impl SidcraftApp {
 fn run_render_command(args: &config::RenderArgs) -> i32 {
     let format = args.format();
     let destination = args.output.clone().or_else(|| {
-        let dir = args.input.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let dir = args
+            .input
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
         (!dir.as_os_str().is_empty()).then_some(dir)
     });
     let destination = destination.unwrap_or_else(|| PathBuf::from("."));
@@ -5216,7 +5403,10 @@ fn run_render_command(args: &config::RenderArgs) -> i32 {
             // eprintln!("Could not parse SID file: {}", args.input.display());
             return 1;
         };
-        let subsong = args.subsong.unwrap_or(sid.start_song).clamp(1, sid.songs.max(1));
+        let subsong = args
+            .subsong
+            .unwrap_or(sid.start_song)
+            .clamp(1, sid.songs.max(1));
         let output = destination.join(engine::export::suggested_filename(&sid, subsong, format));
         vec![ExportTrack {
             label: sid.name.clone(),
@@ -5384,8 +5574,7 @@ fn run_export_job(
             .as_deref()
             .and_then(playlist::hvsc_relative_path)
             .and_then(|path| browser.stil.as_ref()?.get(&path));
-        settings.metadata =
-            engine::export::metadata_for(&sid, track_source.as_deref(), stil);
+        settings.metadata = engine::export::metadata_for(&sid, track_source.as_deref(), stil);
         engine::export::render_to_file(&sid, &settings, &output, &progress);
 
         if let Some(error) = progress.error_message() {
@@ -5525,7 +5714,11 @@ fn attach_parent_console() {
             let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
             let _ = SetStdHandle(STD_ERROR_HANDLE, err);
             // Re-open stdio streams so Rust println!/eprintln! use the console.
-            if let Ok(file) = std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$") {
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("CONOUT$")
+            {
                 use std::os::windows::io::IntoRawHandle;
                 let handle = file.into_raw_handle();
                 let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
@@ -5752,7 +5945,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("SidCraft")
-		// On Wayland the app id is what ties the window to `sidcraft.desktop`,
+        // On Wayland the app id is what ties the window to `sidcraft.desktop`,
         // which is how the desktop environment finds the icon. On X11 it
         // becomes the WM_CLASS (`StartupWMClass` in the desktop file).
         .with_app_id("sidcraft")
@@ -5896,7 +6089,8 @@ mod tests {
         const REMOTE_MIRROR: &str = "https://hvsc.brona.dk/HVSC/C64Music";
         const LOCAL_MIRROR: &str = "file://C:/HVSC/C64Music";
         const HVSC_PATH: &str = "/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid";
-        const REMOTE_URL: &str = "https://hvsc.brona.dk/HVSC/C64Music/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid";
+        const REMOTE_URL: &str =
+            "https://hvsc.brona.dk/HVSC/C64Music/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid";
 
         // HTTP(S) sources are mirror downloads, even if the configured mirror
         // has since been switched to a local folder.
@@ -6023,7 +6217,10 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let path_string = path.to_string_lossy().into_owned();
         assert_eq!(fetch_sid_bytes(&path_string).unwrap(), bytes);
-        assert_eq!(fetch_sid_bytes(&format!("file://{path_string}")).unwrap(), bytes);
+        assert_eq!(
+            fetch_sid_bytes(&format!("file://{path_string}")).unwrap(),
+            bytes
+        );
         std::fs::remove_file(&path).unwrap();
     }
 

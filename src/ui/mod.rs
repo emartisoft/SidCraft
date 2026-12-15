@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Emarti
 //
 // The shell layout follows the PdfCraft / Craft grammar (see the PdfCraft
@@ -24,7 +24,7 @@ use residfp::ChipModel;
 use crate::engine::dj::ModelDownloadProgress;
 use crate::engine::export::ExportFormat;
 use crate::engine::hvsc::HvscDownloadProgress;
-use crate::engine::player::{try_lock_player, Player};
+use crate::engine::player::{Player, try_lock_player};
 use crate::engine::playlist::playlist_display_name;
 use crate::engine::sid_file::SidFile;
 use crate::theme::{self, AccentColor, ThemeKind, ThemePreference, Tokens};
@@ -117,7 +117,6 @@ fn paint_stil_comment_marquee(
         );
     }
 }
-
 
 impl eframe::App for SidcraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -248,9 +247,7 @@ impl eframe::App for SidcraftApp {
         // Keep the trackers on the player's PAL/NTSC timing. Changing the video
         // standard rebuilds them, which also drops history in the old clock.
         if let Some((clock, cycles_per_frame)) = viz_timing
-            .filter(|&(clock, cycles_per_frame)| {
-                !self.viz_hub.matches(clock, cycles_per_frame)
-            })
+            .filter(|&(clock, cycles_per_frame)| !self.viz_hub.matches(clock, cycles_per_frame))
         {
             self.viz_hub.reconfigure(clock, cycles_per_frame);
             self.viz_hub
@@ -357,7 +354,10 @@ impl eframe::App for SidcraftApp {
             } else if self.sid_file.author.is_empty() {
                 format!("{} - SidCraft", self.sid_file.name)
             } else {
-                format!("{} - {} - SidCraft", self.sid_file.author, self.sid_file.name)
+                format!(
+                    "{} - {} - SidCraft",
+                    self.sid_file.author, self.sid_file.name
+                )
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
@@ -439,7 +439,10 @@ impl eframe::App for SidcraftApp {
             // Keep the erase/type effect and visible STIL marquee smooth even while paused.
             ctx.request_repaint_after(Duration::from_millis(25));
         } else if self.hvsc_loading
-            || self.csdb_releases.as_ref().is_some_and(|dialog| dialog.loading)
+            || self
+                .csdb_releases
+                .as_ref()
+                .is_some_and(|dialog| dialog.loading)
             || self.export_running()
             || self.update_busy()
             || matches!(
@@ -470,14 +473,13 @@ impl eframe::App for SidcraftApp {
     /// channel, so the mini player's clear colour can be faded to let the
     /// desktop show through; the full shell clears fully opaque.
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        let alpha = if self.mini_mode { self.mini_opacity } else { 1.0 };
-        egui::Color32::from_rgba_unmultiplied(
-            12,
-            12,
-            12,
-            (alpha * 255.0).round() as u8,
-        )
-        .to_normalized_gamma_f32()
+        let alpha = if self.mini_mode {
+            self.mini_opacity
+        } else {
+            1.0
+        };
+        egui::Color32::from_rgba_unmultiplied(12, 12, 12, (alpha * 255.0).round() as u8)
+            .to_normalized_gamma_f32()
     }
 }
 
@@ -504,10 +506,8 @@ impl SidcraftApp {
                 let content_h = ui.available_height();
 
                 // ── title block, also the window drag handle ────────────────
-                let (header_rect, header) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), 44.0),
-                    Sense::click_and_drag(),
-                );
+                let (header_rect, header) = ui
+                    .allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click_and_drag());
                 let expand_rect = Rect::from_min_size(
                     pos2(header_rect.right() - 26.0, header_rect.top() + 1.0),
                     Vec2::splat(24.0),
@@ -554,7 +554,11 @@ impl SidcraftApp {
                         ui.painter(),
                         expand_rect.shrink(5.0),
                         "maximize",
-                        if resp.hovered() { t.accent } else { t.text_muted },
+                        if resp.hovered() {
+                            t.accent
+                        } else {
+                            t.text_muted
+                        },
                         1.5,
                     );
                     theme::hand(resp)
@@ -563,8 +567,7 @@ impl SidcraftApp {
                 };
 
                 if header.drag_started() && !over_expand {
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
                 if header.double_clicked() && !over_expand {
                     self.exit_mini_mode(ctx);
@@ -627,15 +630,8 @@ impl SidcraftApp {
                         const PLAY_SIZE: f32 = 40.0;
                         const NEXT_SIZE: f32 = 30.0;
                         const GAP: f32 = 10.0;
-                        if transport_button(
-                            ui,
-                            &t,
-                            "prev",
-                            PREV_SIZE,
-                            false,
-                            "Previous track",
-                        )
-                        .clicked()
+                        if transport_button(ui, &t, "prev", PREV_SIZE, false, "Previous track")
+                            .clicked()
                         {
                             self.prev_track();
                         }
@@ -653,7 +649,8 @@ impl SidcraftApp {
                             self.toggle_pause();
                         }
                         ui.add_space(GAP);
-                        if transport_button(ui, &t, "next", NEXT_SIZE, false, "Next track").clicked()
+                        if transport_button(ui, &t, "next", NEXT_SIZE, false, "Next track")
+                            .clicked()
                         {
                             self.next_track();
                         }
@@ -703,11 +700,18 @@ impl SidcraftApp {
                 }
                 // Inset the strokes slightly so they stay visible at the corner.
                 let anchor = pos2(grip_rect.right() - 6.0, grip_rect.bottom() - 6.0);
-                let grip_color = if grip.hovered() { t.accent } else { t.text_faint };
+                let grip_color = if grip.hovered() {
+                    t.accent
+                } else {
+                    t.text_faint
+                };
                 for i in 0..3 {
                     let len = 4.0 + i as f32 * 4.0;
                     ui.painter().line_segment(
-                        [pos2(anchor.x - len, anchor.y), pos2(anchor.x, anchor.y - len)],
+                        [
+                            pos2(anchor.x - len, anchor.y),
+                            pos2(anchor.x, anchor.y - len),
+                        ],
                         Stroke::new(1.5_f32, grip_color),
                     );
                 }
@@ -760,8 +764,7 @@ impl SidcraftApp {
 
                     // Home sits just left of the menu: the shell has a single
                     // top bar, so view switching lives here.
-                    if icon_button(ui, &t, "home", 30.0, self.view == View::Home, "Home")
-                        .clicked()
+                    if icon_button(ui, &t, "home", 30.0, self.view == View::Home, "Home").clicked()
                     {
                         self.view = View::Home;
                     }
@@ -785,7 +788,16 @@ impl SidcraftApp {
                     );
                     ui.add_space(10.0);
 
-                    for view in [View::Player, View::Playlist, View::History, View::Hvsc, View::RandomList, View::Export, View::Connect, View::Settings] {
+                    for view in [
+                        View::Player,
+                        View::Playlist,
+                        View::History,
+                        View::Hvsc,
+                        View::RandomList,
+                        View::Export,
+                        View::Connect,
+                        View::Settings,
+                    ] {
                         if mode_tab(ui, &t, view.label(), self.view == view).clicked() {
                             self.view = view;
                         }
@@ -797,17 +809,32 @@ impl SidcraftApp {
                         // switch and About, so let the search field shrink on
                         // narrow windows instead of pushing them out of view.
                         let search_width = (ui.available_width() - 200.0).clamp(110.0, 240.0);
-                        if icon_button(ui, &t, "mini", 32.0, false, "Mini player (Ctrl+M)").clicked()
+                        if icon_button(ui, &t, "mini", 32.0, false, "Mini player (Ctrl+M)")
+                            .clicked()
                         {
                             self.enter_mini_mode(ui.ctx());
                         }
-                        if icon_button(ui, &t, "panel-right", 32.0, self.right_open, "Toggle inspector")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            &t,
+                            "panel-right",
+                            32.0,
+                            self.right_open,
+                            "Toggle inspector",
+                        )
+                        .clicked()
                         {
                             self.right_open = !self.right_open;
                         }
-                        if icon_button(ui, &t, "panel-left", 32.0, self.left_open, "Toggle tool panel")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            &t,
+                            "panel-left",
+                            32.0,
+                            self.left_open,
+                            "Toggle tool panel",
+                        )
+                        .clicked()
                         {
                             self.left_open = !self.left_open;
                         }
@@ -840,17 +867,18 @@ impl SidcraftApp {
                             t.titlebar
                         };
                         if theme_resp.hovered() {
-                            ui.painter().rect_filled(
-                                theme_rect,
-                                CornerRadius::same(6),
-                                theme_bg,
-                            );
+                            ui.painter()
+                                .rect_filled(theme_rect, CornerRadius::same(6), theme_bg);
                         }
                         paint_theme_icon(
                             ui.painter(),
                             theme_rect.shrink(6.0),
                             t.dark(),
-                            if theme_resp.hovered() { t.accent } else { t.text },
+                            if theme_resp.hovered() {
+                                t.accent
+                            } else {
+                                t.text
+                            },
                             theme_bg,
                         );
                         if theme::hand(theme_resp).on_hover_text(theme_tip).clicked() {
@@ -903,11 +931,17 @@ impl SidcraftApp {
             ui.separator();
             let can_prev = self.current_song > 1;
             let can_next = self.current_song < self.total_songs;
-            if ui.add_enabled(can_prev, egui::Button::new("Previous subsong")).clicked() {
+            if ui
+                .add_enabled(can_prev, egui::Button::new("Previous subsong"))
+                .clicked()
+            {
                 ui.close_menu();
                 self.change_subsong(self.current_song - 1);
             }
-            if ui.add_enabled(can_next, egui::Button::new("Next subsong")).clicked() {
+            if ui
+                .add_enabled(can_next, egui::Button::new("Next subsong"))
+                .clicked()
+            {
                 ui.close_menu();
                 self.change_subsong(self.current_song + 1);
             }
@@ -939,8 +973,7 @@ impl SidcraftApp {
                 {
                     ui.close_menu();
                     self.view = view;
-                    if view != View::Home {
-                    }
+                    if view != View::Home {}
                 }
             }
             ui.separator();
@@ -1019,7 +1052,8 @@ impl SidcraftApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let title_w = (ui.available_width() - 26.0 - ui.spacing().item_spacing.x).max(1.0);
+                    let title_w =
+                        (ui.available_width() - 26.0 - ui.spacing().item_spacing.x).max(1.0);
                     ui.add_sized(
                         [title_w, 26.0],
                         egui::Label::new(
@@ -1042,10 +1076,28 @@ impl SidcraftApp {
                         ui.set_max_width((ui.available_width() - 14.0).max(0.0));
                         ui.add_space(2.0);
 
-                        if tool_row(ui, &t, "home", "Home", "Overview and recent tunes", self.view == View::Home).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "home",
+                            "Home",
+                            "Overview and recent tunes",
+                            self.view == View::Home,
+                        )
+                        .clicked()
+                        {
                             self.view = View::Home;
                         }
-                        if tool_row(ui, &t, "music", "Player", "Now playing and visualiser", self.view == View::Player).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "music",
+                            "Player",
+                            "Now playing and visualiser",
+                            self.view == View::Player,
+                        )
+                        .clicked()
+                        {
                             self.view = View::Player;
                         }
                         let playlist_info = format!(
@@ -1053,25 +1105,88 @@ impl SidcraftApp {
                             playlist_display_name(&self.playlist_path),
                             self.playlist.len()
                         );
-                        if tool_row(ui, &t, "list", "Playlist", &playlist_info, self.view == View::Playlist).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "list",
+                            "Playlist",
+                            &playlist_info,
+                            self.view == View::Playlist,
+                        )
+                        .clicked()
+                        {
                             self.view = View::Playlist;
                         }
-                        if tool_row(ui, &t, "clock", "History", "Recently played tunes and ratings", self.view == View::History).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "clock",
+                            "History",
+                            "Recently played tunes and ratings",
+                            self.view == View::History,
+                        )
+                        .clicked()
+                        {
                             self.view = View::History;
                         }
-                        if tool_row(ui, &t, "globe", "HVSC browser", "Search the High Voltage SID Collection", self.view == View::Hvsc).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "globe",
+                            "HVSC browser",
+                            "Search the High Voltage SID Collection",
+                            self.view == View::Hvsc,
+                        )
+                        .clicked()
+                        {
                             self.view = View::Hvsc;
                         }
-                        if tool_row(ui, &t, "shuffle", "Random List", "Random playlists from HVSC collections", self.view == View::RandomList).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "shuffle",
+                            "Random List",
+                            "Random playlists from HVSC collections",
+                            self.view == View::RandomList,
+                        )
+                        .clicked()
+                        {
                             self.view = View::RandomList;
                         }
-                        if tool_row(ui, &t, "save", "Export", "Render to WAV, FLAC or MP3", self.view == View::Export).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "save",
+                            "Export",
+                            "Render to WAV, FLAC or MP3",
+                            self.view == View::Export,
+                        )
+                        .clicked()
+                        {
                             self.view = View::Export;
                         }
-                        if tool_row(ui, &t, "wifi", "Connect", "LAN stream & remote control", self.view == View::Connect).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "wifi",
+                            "Connect",
+                            "LAN stream & remote control",
+                            self.view == View::Connect,
+                        )
+                        .clicked()
+                        {
                             self.view = View::Connect;
                         }
-                        if tool_row(ui, &t, "gear", "Settings", "Appearance, audio and emulation", self.view == View::Settings).clicked() {
+                        if tool_row(
+                            ui,
+                            &t,
+                            "gear",
+                            "Settings",
+                            "Appearance, audio and emulation",
+                            self.view == View::Settings,
+                        )
+                        .clicked()
+                        {
                             self.view = View::Settings;
                         }
 
@@ -1096,14 +1211,22 @@ impl SidcraftApp {
                         } else {
                             self.sid_file.author.clone()
                         };
-                        ui.label(RichText::new(subtitle).font(theme::regular(11.5)).color(t.text_muted));
+                        ui.label(
+                            RichText::new(subtitle)
+                                .font(theme::regular(11.5))
+                                .color(t.text_muted),
+                        );
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new(if self.paused { "▶  Play" } else { "⏸  Pause" })
-                                            .font(theme::medium(12.0)),
+                                        RichText::new(if self.paused {
+                                            "▶  Play"
+                                        } else {
+                                            "⏸  Pause"
+                                        })
+                                        .font(theme::medium(12.0)),
                                     )
                                     .fill(t.accent)
                                     .stroke(Stroke::NONE)
@@ -1169,31 +1292,76 @@ impl SidcraftApp {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
-                    if icon_button(ui, &t, "home", 34.0, self.view == View::Home, "Home").clicked() {
+                    if icon_button(ui, &t, "home", 34.0, self.view == View::Home, "Home").clicked()
+                    {
                         self.view = View::Home;
                     }
-                    if icon_button(ui, &t, "music", 34.0, self.view == View::Player, "Player").clicked() {
+                    if icon_button(ui, &t, "music", 34.0, self.view == View::Player, "Player")
+                        .clicked()
+                    {
                         self.view = View::Player;
                     }
-                    if icon_button(ui, &t, "list", 34.0, self.view == View::Playlist, "Playlist").clicked() {
+                    if icon_button(
+                        ui,
+                        &t,
+                        "list",
+                        34.0,
+                        self.view == View::Playlist,
+                        "Playlist",
+                    )
+                    .clicked()
+                    {
                         self.view = View::Playlist;
                     }
-                    if icon_button(ui, &t, "clock", 34.0, self.view == View::History, "History").clicked() {
+                    if icon_button(ui, &t, "clock", 34.0, self.view == View::History, "History")
+                        .clicked()
+                    {
                         self.view = View::History;
                     }
-                    if icon_button(ui, &t, "globe", 34.0, self.view == View::Hvsc, "HVSC browser").clicked() {
+                    if icon_button(
+                        ui,
+                        &t,
+                        "globe",
+                        34.0,
+                        self.view == View::Hvsc,
+                        "HVSC browser",
+                    )
+                    .clicked()
+                    {
                         self.view = View::Hvsc;
                     }
-                    if icon_button(ui, &t, "shuffle", 34.0, self.view == View::RandomList, "Random List").clicked() {
+                    if icon_button(
+                        ui,
+                        &t,
+                        "shuffle",
+                        34.0,
+                        self.view == View::RandomList,
+                        "Random List",
+                    )
+                    .clicked()
+                    {
                         self.view = View::RandomList;
                     }
-                    if icon_button(ui, &t, "save", 34.0, self.view == View::Export, "Export").clicked() {
+                    if icon_button(ui, &t, "save", 34.0, self.view == View::Export, "Export")
+                        .clicked()
+                    {
                         self.view = View::Export;
                     }
-                    if icon_button(ui, &t, "wifi", 34.0, self.view == View::Connect, "Connect").clicked() {
+                    if icon_button(ui, &t, "wifi", 34.0, self.view == View::Connect, "Connect")
+                        .clicked()
+                    {
                         self.view = View::Connect;
                     }
-                    if icon_button(ui, &t, "gear", 34.0, self.view == View::Settings, "Settings").clicked() {
+                    if icon_button(
+                        ui,
+                        &t,
+                        "gear",
+                        34.0,
+                        self.view == View::Settings,
+                        "Settings",
+                    )
+                    .clicked()
+                    {
                         self.view = View::Settings;
                     }
                 });
@@ -1203,7 +1371,16 @@ impl SidcraftApp {
                     if icon_button(ui, &t, "next", 32.0, false, "Next track").clicked() {
                         self.next_track();
                     }
-                    if icon_button(ui, &t, if self.paused { "play" } else { "pause" }, 32.0, false, "Play / pause").clicked() {
+                    if icon_button(
+                        ui,
+                        &t,
+                        if self.paused { "play" } else { "pause" },
+                        32.0,
+                        false,
+                        "Play / pause",
+                    )
+                    .clicked()
+                    {
                         self.toggle_pause();
                     }
                     if icon_button(ui, &t, "prev", 32.0, false, "Previous track").clicked() {
@@ -1233,7 +1410,9 @@ impl SidcraftApp {
                     })
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let title_w = (ui.available_width() - 26.0 - ui.spacing().item_spacing.x).max(1.0);
+                            let title_w =
+                                (ui.available_width() - 26.0 - ui.spacing().item_spacing.x)
+                                    .max(1.0);
                             ui.add_sized(
                                 [title_w, 26.0],
                                 egui::Label::new(
@@ -1265,13 +1444,21 @@ impl SidcraftApp {
                                 ui.set_width(ui.available_width());
 
                                 let title = self.track_title();
-                                ui.label(RichText::new(title).font(theme::semibold(17.0)).color(t.text));
+                                ui.label(
+                                    RichText::new(title)
+                                        .font(theme::semibold(17.0))
+                                        .color(t.text),
+                                );
                                 let author = if self.sid_file.author.is_empty() {
                                     "Unknown author".to_string()
                                 } else {
                                     self.sid_file.author.clone()
                                 };
-                                ui.label(RichText::new(author).font(theme::regular(12.5)).color(t.text_muted));
+                                ui.label(
+                                    RichText::new(author)
+                                        .font(theme::regular(12.5))
+                                        .color(t.text_muted),
+                                );
                                 if !self.sid_file.released.is_empty() {
                                     ui.label(
                                         RichText::new(&self.sid_file.released)
@@ -1307,7 +1494,10 @@ impl SidcraftApp {
                                         }
                                         ui.label(
                                             RichText::new(if plays > 0 {
-                                                format!("{plays} play{}", if plays == 1 { "" } else { "s" })
+                                                format!(
+                                                    "{plays} play{}",
+                                                    if plays == 1 { "" } else { "s" }
+                                                )
                                             } else {
                                                 "Not played yet".to_string()
                                             })
@@ -1321,7 +1511,12 @@ impl SidcraftApp {
                                 section_title(ui, &t, "Properties");
                                 property_row_right(ui, &t, "Format", &self.sid_file.magic);
                                 property_row_right(ui, &t, "Songs", &self.total_songs.to_string());
-                                property_row_right(ui, &t, "Subsong", &format!("{} of {}", self.current_song, self.total_songs));
+                                property_row_right(
+                                    ui,
+                                    &t,
+                                    "Subsong",
+                                    &format!("{} of {}", self.current_song, self.total_songs),
+                                );
                                 if let Some(player) = self.active_player_name.as_deref() {
                                     property_row_right(ui, &t, "Player", player);
                                 }
@@ -1374,7 +1569,16 @@ impl SidcraftApp {
                                     "Load-Init-Play",
                                     &format!("${load:04X}-${init:04X}-${play:04X}"),
                                 );
-                                property_row_right(ui, &t, "Filter", if self.ekv_filter { "EKV on" } else { "Standard" });
+                                property_row_right(
+                                    ui,
+                                    &t,
+                                    "Filter",
+                                    if self.ekv_filter {
+                                        "EKV on"
+                                    } else {
+                                        "Standard"
+                                    },
+                                );
 
                                 let has_releases = self.active_sid_hvsc_path().is_some();
                                 if has_releases || stil_comment_data.is_some() {
@@ -1520,18 +1724,30 @@ impl SidcraftApp {
                     })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new("Welcome to SidCraft")
-                                .font(theme::semibold(24.0))
-                                .color(t.text),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "A local, open-source C64 SID player and HVSC browser.",
-                            )
-                            .font(theme::regular(14.0))
-                            .color(t.text_muted),
-                        );
+                        ui.horizontal(|ui| {
+                            let logo_size = 72.0;
+                            if let Some(texture) = crate::app_icon::texture(ui.ctx()) {
+                                ui.add(
+                                    egui::Image::from_texture(&texture)
+                                        .fit_to_exact_size(vec2(logo_size, logo_size)),
+                                );
+                            }
+                            ui.add_space(12.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new("Welcome to SidCraft")
+                                        .font(theme::semibold(24.0))
+                                        .color(t.text),
+                                );
+                                ui.label(
+                                    RichText::new(
+                                        "A local, open-source C64 SID player and HVSC browser.",
+                                    )
+                                    .font(theme::regular(14.0))
+                                    .color(t.text_muted),
+                                );
+                            });
+                        });
                         ui.add_space(16.0);
 
                         // Now-playing card.
@@ -1543,9 +1759,20 @@ impl SidcraftApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    let (icon_rect, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
-                                    ui.painter().rect_filled(icon_rect, CornerRadius::same(10), t.accent_soft);
-                                    paint_icon(ui.painter(), icon_rect.shrink(9.0), "music", t.accent, 1.7);
+                                    let (icon_rect, _) =
+                                        ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                                    ui.painter().rect_filled(
+                                        icon_rect,
+                                        CornerRadius::same(10),
+                                        t.accent_soft,
+                                    );
+                                    paint_icon(
+                                        ui.painter(),
+                                        icon_rect.shrink(9.0),
+                                        "music",
+                                        t.accent,
+                                        1.7,
+                                    );
                                     ui.add_space(4.0);
                                     ui.vertical(|ui| {
                                         ui.label(
@@ -1570,7 +1797,13 @@ impl SidcraftApp {
                                         );
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if primary_button(ui, &t, if self.paused { "Play" } else { "Pause" }).clicked() {
+                                        if primary_button(
+                                            ui,
+                                            &t,
+                                            if self.paused { "Play" } else { "Pause" },
+                                        )
+                                        .clicked()
+                                        {
                                             self.toggle_pause();
                                         }
                                         if secondary_button(ui, &t, "Open file").clicked() {
@@ -1580,7 +1813,8 @@ impl SidcraftApp {
                                 });
                                 ui.add_space(12.0);
                                 let total = self.song_timeout.as_secs_f32().max(1.0);
-                                let fraction = (self.current_elapsed().as_secs_f32() / total).clamp(0.0, 1.0);
+                                let fraction =
+                                    (self.current_elapsed().as_secs_f32() / total).clamp(0.0, 1.0);
                                 if let Some(f) = seek_bar(ui, &t, fraction) {
                                     self.seek_to_fraction(f);
                                 }
@@ -1596,17 +1830,54 @@ impl SidcraftApp {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(14.0, 14.0);
                             let cards = [
-                                (View::Player, "music", "Player", "Watch the voices and control playback"),
-                                (View::Playlist, "list", "Playlist", "Open, reorder and play your m3u tracks"),
-                                (View::History, "clock", "History", "Recently played tunes and ratings"),
-                                (View::Hvsc, "globe", "HVSC browser", "Search the High Voltage SID Collection"),
-                                (View::RandomList, "shuffle", "Random List", "Build a random playlist from HVSC"),
+                                (
+                                    View::Player,
+                                    "music",
+                                    "Player",
+                                    "Watch the voices and control playback",
+                                ),
+                                (
+                                    View::Playlist,
+                                    "list",
+                                    "Playlist",
+                                    "Open, reorder and play your m3u tracks",
+                                ),
+                                (
+                                    View::History,
+                                    "clock",
+                                    "History",
+                                    "Recently played tunes and ratings",
+                                ),
+                                (
+                                    View::Hvsc,
+                                    "globe",
+                                    "HVSC browser",
+                                    "Search the High Voltage SID Collection",
+                                ),
+                                (
+                                    View::RandomList,
+                                    "shuffle",
+                                    "Random List",
+                                    "Build a random playlist from HVSC",
+                                ),
                                 (View::Export, "save", "Export", "Render to WAV, FLAC or MP3"),
-                                (View::Connect, "wifi", "Connect", "LAN stream & remote control"),
-                                (View::Settings, "gear", "Settings", "Theme, emulation and visualiser"),
+                                (
+                                    View::Connect,
+                                    "wifi",
+                                    "Connect",
+                                    "LAN stream & remote control",
+                                ),
+                                (
+                                    View::Settings,
+                                    "gear",
+                                    "Settings",
+                                    "Theme, emulation and visualiser",
+                                ),
                             ];
                             for (view, icon, title, blurb) in cards {
-                                if tool_card(ui, &t, icon, title, blurb, t.voice(view as usize)).clicked() {
+                                if tool_card(ui, &t, icon, title, blurb, t.voice(view as usize))
+                                    .clicked()
+                                {
                                     self.view = view;
                                 }
                             }
@@ -1640,11 +1911,15 @@ impl SidcraftApp {
                                 .iter()
                                 .enumerate()
                                 .take(7)
-                                .map(|(i, e)| (i, e.display_name.clone(), e.source.clone(), e.subsong))
+                                .map(|(i, e)| {
+                                    (i, e.display_name.clone(), e.source.clone(), e.subsong)
+                                })
                                 .collect();
                             for (idx, name, source, subsong) in rows {
                                 let selected = idx == self.selected_playlist_idx;
-                                let row = playlist_row(ui, &t, idx, &name, &source, subsong, selected, false);
+                                let row = playlist_row(
+                                    ui, &t, idx, &name, &source, subsong, selected, false,
+                                );
                                 if row.double_clicked() {
                                     play = Some(idx);
                                 }
@@ -1673,9 +1948,7 @@ impl SidcraftApp {
 
         egui::ScrollArea::both()
             .auto_shrink([false, false])
-            .scroll_bar_visibility(
-                egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
-            )
+            .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
                 let available = ui.available_width();
                 // Leave room for the frame margin and both gutters so the card
@@ -1696,421 +1969,536 @@ impl SidcraftApp {
                     .horizontal(|ui| {
                         ui.add_space(side_gutter);
                         let response = egui::Frame::NONE
-                        .fill(t.card)
-                        .stroke(Stroke::new(1.0_f32, t.border))
-                        .shadow(egui::epaint::Shadow {
-                            offset: [0, 3],
-                            blur: 14,
-                            spread: 0,
-                            color: t.page_shadow,
-                        })
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::same(CARD_MARGIN as i8))
-                        .show(ui, |ui| {
-                            // The frame inherits the surrounding horizontal
-                            // layout; give the card its own vertical column.
-                            ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                                ui.set_width(page_width);
+                            .fill(t.card)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .shadow(egui::epaint::Shadow {
+                                offset: [0, 3],
+                                blur: 14,
+                                spread: 0,
+                                color: t.page_shadow,
+                            })
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(CARD_MARGIN as i8))
+                            .show(ui, |ui| {
+                                // The frame inherits the surrounding horizontal
+                                // layout; give the card its own vertical column.
+                                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                                    ui.set_width(page_width);
 
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(
-                                            RichText::new(self.track_title())
-                                                .font(theme::semibold(20.0))
-                                                .color(t.text),
-                                        );
-                                        let author = if self.sid_file.author.is_empty() {
-                                            "Unknown author".to_string()
-                                        } else {
-                                            self.sid_file.author.clone()
-                                        };
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{author}  ·  {}",
-                                                if self.sid_file.released.is_empty() {
-                                                    "Unknown release"
-                                                } else {
-                                                    &self.sid_file.released
-                                                }
-                                            ))
-                                            .font(theme::regular(12.0))
-                                            .color(t.text_muted),
-                                        );
-                                    });
-                                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                                        // The visualiser selector stays pinned
-                                        // to the top-right of the header.
-                                        ui.allocate_ui_with_layout(
-                                            vec2(128.0, 0.0),
-                                            Layout::top_down(Align::Max),
-                                            |ui| {
-                                                let mut mode = self.viz_mode;
-                                                egui::ComboBox::from_id_salt("player-viz")
-                                                    .width(128.0)
-                                                    .selected_text(
-                                                        RichText::new(mode.label())
-                                                            .font(theme::medium(11.0)),
-                                                    )
-                                                    .show_ui(ui, |ui| {
-                                                        for option in VizMode::ALL {
-                                                            ui.selectable_value(
-                                                                &mut mode,
-                                                                option,
-                                                                option.label(),
-                                                            );
-                                                        }
-                                                    });
-                                                if mode != self.viz_mode {
-                                                    self.viz_mode = mode;
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-
-                                ui.add_space(14.0);
-
-                                match self.viz_mode {
-                                    VizMode::PitchGraph => {
-                                        self.pitch_view.controls(ui);
-                                        ui.add_space(4.0);
-                                    }
-                                    VizMode::MemoryHeatMap => {
-                                        self.heat_view.controls(ui, &mut self.viz_hub.heat);
-                                        ui.add_space(4.0);
-                                    }
-                                    _ => {}
-                                }
-
-                                let (display_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 276.0), Sense::hover());
-                                match self.viz_mode {
-                                    VizMode::Scope => self.paint_scope(ui, &t, display_rect, false),
-                                    VizMode::Vu => self.paint_display_vu(ui, &t, display_rect, false),
-                                    VizMode::Spectrum => self.paint_spectrum(ui, &t, display_rect, false),
-                                    VizMode::Spectrogram => {
-                                        self.paint_spectrogram(ui, &t, display_rect, false);
-                                    }
-                                    VizMode::Oscilloscope => {
-                                        self.paint_oscilloscope(ui, &t, display_rect, false);
-                                    }
-                                    VizMode::PianoRoll => self.paint_piano_roll(ui, &t, display_rect, false),
-                                    VizMode::PitchGraph => {
-                                        self.paint_pitch_graph(ui, &t, display_rect, false);
-                                    }
-                                    VizMode::MemoryHeatMap => {
-                                        self.paint_heat_map(ui, &t, display_rect, false);
-                                    }
-                                    VizMode::Filter => self.paint_filter(ui, &t, display_rect, false),
-                                    VizMode::Adsr => self.paint_adsr(ui, &t, display_rect, false),
-                                    VizMode::RasterBars => self.paint_raster_bars(ui, &t, display_rect, false),
-                                    VizMode::Plasma => self.paint_plasma(ui, &t, display_rect, false),
-                                    VizMode::Starfield => self.paint_starfield(ui, &t, display_rect, false),
-                                    VizMode::Checkerboard => self.paint_checkerboard(ui, &t, display_rect, false),
-                                    VizMode::Registers => self.paint_registers(ui, &t, display_rect, false),
-                                }
-
-                                ui.add_space(10.0);
-                                let total = self.song_timeout.as_secs_f32().max(1.0);
-                                let fraction = (self.current_elapsed().as_secs_f32() / total).clamp(0.0, 1.0);
-                                if let Some(f) = seek_bar(ui, &t, fraction) {
-                                    self.seek_to_fraction(f);
-                                }
-                                // Elapsed and total time sit at the edges, with the
-                                // whole play/pause/stop/next/shuffle/repeat/DJ group
-                                // centred between them.
-                                let elapsed_text = format_duration(self.current_elapsed());
-                                let total_text = format_duration(self.song_timeout);
-                                let time_font = theme::mono(11.0);
-                                let elapsed_w = text_width(ui, &elapsed_text, &time_font);
-                                let total_w = text_width(ui, &total_text, &time_font);
-                                const TRANSPORT_SIZE: f32 = 46.0;
-                                // The play/pause button is the main action, so
-                                // it is a little larger than its neighbours.
-                                const PLAY_SIZE: f32 = 54.0;
-                                const TOGGLE_SIZE: f32 = 34.0;
-                                const TRANSPORT_GAP: f32 = 8.0;
-                                let group_w = TRANSPORT_SIZE * 3.0
-                                    + PLAY_SIZE
-                                    + TOGGLE_SIZE * 3.0
-                                    + TRANSPORT_GAP * 6.0;
-
-                                // A fixed-height row keeps the time labels and the
-                                // transport buttons on the same vertical centre.
-                                ui.allocate_ui_with_layout(
-                                    vec2(ui.available_width(), PLAY_SIZE),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 0.0;
-                                        ui.add_sized(
-                                            [elapsed_w, 18.0],
-                                            egui::Label::new(
-                                                RichText::new(elapsed_text)
-                                                    .font(time_font.clone())
-                                                    .color(t.text_muted),
-                                            )
-                                            .extend(),
-                                        );
-
-                                        let center_w = (ui.available_width() - total_w).max(0.0);
-                                        ui.add_space(((center_w - group_w) / 2.0).max(0.0));
-                                        // Keep the buttons as direct children of
-                                        // this row so they share its vertical
-                                        // centre with the time labels.
-                                        if transport_button(ui, &t, "prev", TRANSPORT_SIZE, false, "Previous track").clicked() {
-                                            self.prev_track();
-                                        }
-                                        ui.add_space(TRANSPORT_GAP);
-                                        if transport_button(ui, &t, if self.paused { "play" } else { "pause" }, PLAY_SIZE, true, "Play / pause").clicked() {
-                                            self.toggle_pause();
-                                        }
-                                        ui.add_space(TRANSPORT_GAP);
-                                        if transport_button(ui, &t, "stop", TRANSPORT_SIZE, false, "Stop").clicked() {
-                                            self.stop_playback();
-                                        }
-                                        ui.add_space(TRANSPORT_GAP);
-                                        if transport_button(ui, &t, "next", TRANSPORT_SIZE, false, "Next track").clicked() {
-                                            self.next_track();
-                                        }
-                                        ui.add_space(TRANSPORT_GAP);
-                                        if icon_button_glyph(ui, &t, "shuffle", TOGGLE_SIZE, 20.0, 1.9, self.shuffle, "Shuffle").clicked() {
-                                            self.shuffle = !self.shuffle;
-                                        }
-                                        ui.add_space(TRANSPORT_GAP);
-                                        if icon_button_glyph(ui, &t, "repeat", TOGGLE_SIZE, 20.0, 1.9, self.repeat_mode.is_active(), "Repeat").clicked() {
-                                            self.toggle_repeat();
-                                        }
-                                        ui.add_space(TRANSPORT_GAP);
-                                        let dj_enabled = self.dj.enabled();
-                                        if icon_button_glyph(
-                                            ui,
-                                            &t,
-                                            if dj_enabled { "megaphone" } else { "megaphone-off" },
-                                            TOGGLE_SIZE,
-                                            20.0,
-                                            1.9,
-                                            dj_enabled,
-                                            if dj_enabled {
-                                                "DJ announcements on — click to disable"
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(self.track_title())
+                                                    .font(theme::semibold(20.0))
+                                                    .color(t.text),
+                                            );
+                                            let author = if self.sid_file.author.is_empty() {
+                                                "Unknown author".to_string()
                                             } else {
-                                                "DJ announcements off — click to enable"
-                                            },
-                                        )
-                                        .clicked()
-                                        {
-                                            self.set_dj_enabled(!dj_enabled);
+                                                self.sid_file.author.clone()
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{author}  ·  {}",
+                                                    if self.sid_file.released.is_empty() {
+                                                        "Unknown release"
+                                                    } else {
+                                                        &self.sid_file.released
+                                                    }
+                                                ))
+                                                .font(theme::regular(12.0))
+                                                .color(t.text_muted),
+                                            );
+                                        });
+                                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                                            // The visualiser selector stays pinned
+                                            // to the top-right of the header.
+                                            ui.allocate_ui_with_layout(
+                                                vec2(128.0, 0.0),
+                                                Layout::top_down(Align::Max),
+                                                |ui| {
+                                                    let mut mode = self.viz_mode;
+                                                    egui::ComboBox::from_id_salt("player-viz")
+                                                        .width(128.0)
+                                                        .selected_text(
+                                                            RichText::new(mode.label())
+                                                                .font(theme::medium(11.0)),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            for option in VizMode::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut mode,
+                                                                    option,
+                                                                    option.label(),
+                                                                );
+                                                            }
+                                                        });
+                                                    if mode != self.viz_mode {
+                                                        self.viz_mode = mode;
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+
+                                    ui.add_space(14.0);
+
+                                    match self.viz_mode {
+                                        VizMode::PitchGraph => {
+                                            self.pitch_view.controls(ui);
+                                            ui.add_space(4.0);
                                         }
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        VizMode::MemoryHeatMap => {
+                                            self.heat_view.controls(ui, &mut self.viz_hub.heat);
+                                            ui.add_space(4.0);
+                                        }
+                                        _ => {}
+                                    }
+
+                                    let (display_rect, _) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), 276.0),
+                                        Sense::hover(),
+                                    );
+                                    match self.viz_mode {
+                                        VizMode::Scope => {
+                                            self.paint_scope(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::Vu => {
+                                            self.paint_display_vu(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::Spectrum => {
+                                            self.paint_spectrum(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::Spectrogram => {
+                                            self.paint_spectrogram(ui, &t, display_rect, false);
+                                        }
+                                        VizMode::Oscilloscope => {
+                                            self.paint_oscilloscope(ui, &t, display_rect, false);
+                                        }
+                                        VizMode::PianoRoll => {
+                                            self.paint_piano_roll(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::PitchGraph => {
+                                            self.paint_pitch_graph(ui, &t, display_rect, false);
+                                        }
+                                        VizMode::MemoryHeatMap => {
+                                            self.paint_heat_map(ui, &t, display_rect, false);
+                                        }
+                                        VizMode::Filter => {
+                                            self.paint_filter(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::Adsr => {
+                                            self.paint_adsr(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::RasterBars => {
+                                            self.paint_raster_bars(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::Plasma => {
+                                            self.paint_plasma(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::Starfield => {
+                                            self.paint_starfield(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::Checkerboard => {
+                                            self.paint_checkerboard(ui, &t, display_rect, false)
+                                        }
+                                        VizMode::Registers => {
+                                            self.paint_registers(ui, &t, display_rect, false)
+                                        }
+                                    }
+
+                                    ui.add_space(10.0);
+                                    let total = self.song_timeout.as_secs_f32().max(1.0);
+                                    let fraction = (self.current_elapsed().as_secs_f32() / total)
+                                        .clamp(0.0, 1.0);
+                                    if let Some(f) = seek_bar(ui, &t, fraction) {
+                                        self.seek_to_fraction(f);
+                                    }
+                                    // Elapsed and total time sit at the edges, with the
+                                    // whole play/pause/stop/next/shuffle/repeat/DJ group
+                                    // centred between them.
+                                    let elapsed_text = format_duration(self.current_elapsed());
+                                    let total_text = format_duration(self.song_timeout);
+                                    let time_font = theme::mono(11.0);
+                                    let elapsed_w = text_width(ui, &elapsed_text, &time_font);
+                                    let total_w = text_width(ui, &total_text, &time_font);
+                                    const TRANSPORT_SIZE: f32 = 46.0;
+                                    // The play/pause button is the main action, so
+                                    // it is a little larger than its neighbours.
+                                    const PLAY_SIZE: f32 = 54.0;
+                                    const TOGGLE_SIZE: f32 = 34.0;
+                                    const TRANSPORT_GAP: f32 = 8.0;
+                                    let group_w = TRANSPORT_SIZE * 3.0
+                                        + PLAY_SIZE
+                                        + TOGGLE_SIZE * 3.0
+                                        + TRANSPORT_GAP * 6.0;
+
+                                    // A fixed-height row keeps the time labels and the
+                                    // transport buttons on the same vertical centre.
+                                    ui.allocate_ui_with_layout(
+                                        vec2(ui.available_width(), PLAY_SIZE),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
                                             ui.add_sized(
-                                                [total_w, 18.0],
+                                                [elapsed_w, 18.0],
                                                 egui::Label::new(
-                                                    RichText::new(total_text)
-                                                        .font(time_font)
-                                                        .color(t.text_faint),
+                                                    RichText::new(elapsed_text)
+                                                        .font(time_font.clone())
+                                                        .color(t.text_muted),
                                                 )
                                                 .extend(),
                                             );
-                                        });
-                                    },
-                                );
 
-                                // Subsong stepping and volume live on their own row
-                                // below the transport controls. The row wraps on
-                                // narrow windows instead of letting the right-hand
-                                // group overlap the subsong buttons.
-                                ui.add_space(8.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    // The chip-model button sits to the left of
-                                    // the subsong stepper.
-                                    if secondary_button_with_font(
-                                        ui,
-                                        &t,
-                                        self.chip_label(),
-                                        theme::medium(11.0),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.cycle_chip_model();
-                                    }
-                                    // Filter-model toggle: "EKV" when the
-                                    // transistor model is on, "STD" for the
-                                    // standard spline filter. The choice is a
-                                    // persisted preference.
-                                    let filter_label =
-                                        if self.ekv_filter { "EKV" } else { "STD" };
-                                    if secondary_button_with_font(
-                                        ui,
-                                        &t,
-                                        filter_label,
-                                        theme::medium(11.0),
-                                    )
-                                    .on_hover_text(
-                                        "Filter model: EKV transistor (6581) / standard",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.set_ekv_filter(!self.ekv_filter);
-                                    }
-                                    if icon_button(ui, &t, "chevron-left", 34.0, false, "Previous subsong").clicked() && self.current_song > 1 {
-                                        self.change_subsong(self.current_song - 1);
-                                    }
-                                    ui.label(
-                                        RichText::new(format!("{:02}/{:02}", self.current_song, self.total_songs))
-                                            .font(theme::mono(12.0))
-                                            .color(t.text_muted),
+                                            let center_w =
+                                                (ui.available_width() - total_w).max(0.0);
+                                            ui.add_space(((center_w - group_w) / 2.0).max(0.0));
+                                            // Keep the buttons as direct children of
+                                            // this row so they share its vertical
+                                            // centre with the time labels.
+                                            if transport_button(
+                                                ui,
+                                                &t,
+                                                "prev",
+                                                TRANSPORT_SIZE,
+                                                false,
+                                                "Previous track",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.prev_track();
+                                            }
+                                            ui.add_space(TRANSPORT_GAP);
+                                            if transport_button(
+                                                ui,
+                                                &t,
+                                                if self.paused { "play" } else { "pause" },
+                                                PLAY_SIZE,
+                                                true,
+                                                "Play / pause",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.toggle_pause();
+                                            }
+                                            ui.add_space(TRANSPORT_GAP);
+                                            if transport_button(
+                                                ui,
+                                                &t,
+                                                "stop",
+                                                TRANSPORT_SIZE,
+                                                false,
+                                                "Stop",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.stop_playback();
+                                            }
+                                            ui.add_space(TRANSPORT_GAP);
+                                            if transport_button(
+                                                ui,
+                                                &t,
+                                                "next",
+                                                TRANSPORT_SIZE,
+                                                false,
+                                                "Next track",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.next_track();
+                                            }
+                                            ui.add_space(TRANSPORT_GAP);
+                                            if icon_button_glyph(
+                                                ui,
+                                                &t,
+                                                "shuffle",
+                                                TOGGLE_SIZE,
+                                                20.0,
+                                                1.9,
+                                                self.shuffle,
+                                                "Shuffle",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.shuffle = !self.shuffle;
+                                            }
+                                            ui.add_space(TRANSPORT_GAP);
+                                            if icon_button_glyph(
+                                                ui,
+                                                &t,
+                                                "repeat",
+                                                TOGGLE_SIZE,
+                                                20.0,
+                                                1.9,
+                                                self.repeat_mode.is_active(),
+                                                "Repeat",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.toggle_repeat();
+                                            }
+                                            ui.add_space(TRANSPORT_GAP);
+                                            let dj_enabled = self.dj.enabled();
+                                            if icon_button_glyph(
+                                                ui,
+                                                &t,
+                                                if dj_enabled {
+                                                    "megaphone"
+                                                } else {
+                                                    "megaphone-off"
+                                                },
+                                                TOGGLE_SIZE,
+                                                20.0,
+                                                1.9,
+                                                dj_enabled,
+                                                if dj_enabled {
+                                                    "DJ announcements on — click to disable"
+                                                } else {
+                                                    "DJ announcements off — click to enable"
+                                                },
+                                            )
+                                            .clicked()
+                                            {
+                                                self.set_dj_enabled(!dj_enabled);
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.add_sized(
+                                                        [total_w, 18.0],
+                                                        egui::Label::new(
+                                                            RichText::new(total_text)
+                                                                .font(time_font)
+                                                                .color(t.text_faint),
+                                                        )
+                                                        .extend(),
+                                                    );
+                                                },
+                                            );
+                                        },
                                     );
-                                    if icon_button(ui, &t, "chevron-right", 34.0, false, "Next subsong").clicked() && self.current_song < self.total_songs {
-                                        self.change_subsong(self.current_song + 1);
-                                    }
 
-                                    // Keep the volume/mute/download/add group on
-                                    // this row and end it at the same right edge
-                                    // as the total-time label above, whether or
-                                    // not the optional download button is visible.
-                                    let spacing = ui.spacing().item_spacing.x;
-                                    // `available_width` reports the whole row in a
-                                    // wrapped layout, so use the cursor-relative
-                                    // rect for the space left on this row.
-                                    let remaining = ui.available_rect_before_wrap().width();
-                                    let show_download = self.can_download_current_sid();
-                                    let button_count = if show_download { 3.0 } else { 2.0 };
-                                    // `add_space` adds no item spacing of its own, so
-                                    // count only the gaps between the volume bar and
-                                    // the buttons. Counting one extra leaves the last
-                                    // button short of the total-time label's edge.
-                                    let fixed_width =
-                                        button_count * 40.0 + button_count * spacing;
-                                    let volume_width =
-                                        110.0_f32.min((remaining - fixed_width).max(44.0));
-                                    ui.add_space(
-                                        (remaining - fixed_width - volume_width).max(0.0),
-                                    );
-
-                                    let muted =
-                                        self.muted.load(std::sync::atomic::Ordering::SeqCst);
-                                    let frac = if muted {
-                                        0.0
-                                    } else {
-                                        f32::from_bits(
-                                            self.volume.load(std::sync::atomic::Ordering::Relaxed),
-                                        )
-                                    };
-                                    if let Some(f) = volume_bar(ui, &t, frac, volume_width) {
-                                        self.volume.store(
-                                            f.to_bits(),
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
-                                        // Adjusting the slider always leaves mute.
-                                        self.muted.store(
-                                            false,
-                                            std::sync::atomic::Ordering::SeqCst,
-                                        );
-                                    }
-                                    if icon_button_glyph(
-                                        ui,
-                                        &t,
-                                        if muted { "speaker-off" } else { "speaker" },
-                                        40.0,
-                                        21.0,
-                                        1.6,
-                                        false,
-                                        "Mute / unmute",
-                                    )
-                                    .clicked()
-                                    {
-                                        self.muted
-                                            .store(!muted, std::sync::atomic::Ordering::SeqCst);
-                                    }
-                                    if show_download
-                                        && icon_button_glyph(
+                                    // Subsong stepping and volume live on their own row
+                                    // below the transport controls. The row wraps on
+                                    // narrow windows instead of letting the right-hand
+                                    // group overlap the subsong buttons.
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        // The chip-model button sits to the left of
+                                        // the subsong stepper.
+                                        if secondary_button_with_font(
                                             ui,
                                             &t,
-                                            "download",
+                                            self.chip_label(),
+                                            theme::medium(11.0),
+                                        )
+                                        .clicked()
+                                        {
+                                            self.cycle_chip_model();
+                                        }
+                                        // Filter-model toggle: "EKV" when the
+                                        // transistor model is on, "STD" for the
+                                        // standard spline filter. The choice is a
+                                        // persisted preference.
+                                        let filter_label =
+                                            if self.ekv_filter { "EKV" } else { "STD" };
+                                        if secondary_button_with_font(
+                                            ui,
+                                            &t,
+                                            filter_label,
+                                            theme::medium(11.0),
+                                        )
+                                        .on_hover_text(
+                                            "Filter model: EKV transistor (6581) / standard",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.set_ekv_filter(!self.ekv_filter);
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            &t,
+                                            "chevron-left",
+                                            34.0,
+                                            false,
+                                            "Previous subsong",
+                                        )
+                                        .clicked()
+                                            && self.current_song > 1
+                                        {
+                                            self.change_subsong(self.current_song - 1);
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:02}/{:02}",
+                                                self.current_song, self.total_songs
+                                            ))
+                                            .font(theme::mono(12.0))
+                                            .color(t.text_muted),
+                                        );
+                                        if icon_button(
+                                            ui,
+                                            &t,
+                                            "chevron-right",
+                                            34.0,
+                                            false,
+                                            "Next subsong",
+                                        )
+                                        .clicked()
+                                            && self.current_song < self.total_songs
+                                        {
+                                            self.change_subsong(self.current_song + 1);
+                                        }
+
+                                        // Keep the volume/mute/download/add group on
+                                        // this row and end it at the same right edge
+                                        // as the total-time label above, whether or
+                                        // not the optional download button is visible.
+                                        let spacing = ui.spacing().item_spacing.x;
+                                        // `available_width` reports the whole row in a
+                                        // wrapped layout, so use the cursor-relative
+                                        // rect for the space left on this row.
+                                        let remaining = ui.available_rect_before_wrap().width();
+                                        let show_download = self.can_download_current_sid();
+                                        let button_count = if show_download { 3.0 } else { 2.0 };
+                                        // `add_space` adds no item spacing of its own, so
+                                        // count only the gaps between the volume bar and
+                                        // the buttons. Counting one extra leaves the last
+                                        // button short of the total-time label's edge.
+                                        let fixed_width =
+                                            button_count * 40.0 + button_count * spacing;
+                                        let volume_width =
+                                            110.0_f32.min((remaining - fixed_width).max(44.0));
+                                        ui.add_space(
+                                            (remaining - fixed_width - volume_width).max(0.0),
+                                        );
+
+                                        let muted =
+                                            self.muted.load(std::sync::atomic::Ordering::SeqCst);
+                                        let frac = if muted {
+                                            0.0
+                                        } else {
+                                            f32::from_bits(
+                                                self.volume
+                                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                            )
+                                        };
+                                        if let Some(f) = volume_bar(ui, &t, frac, volume_width) {
+                                            self.volume.store(
+                                                f.to_bits(),
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                            // Adjusting the slider always leaves mute.
+                                            self.muted
+                                                .store(false, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                        if icon_button_glyph(
+                                            ui,
+                                            &t,
+                                            if muted { "speaker-off" } else { "speaker" },
                                             40.0,
                                             21.0,
                                             1.6,
                                             false,
-                                            "Download current SID file…",
+                                            "Mute / unmute",
                                         )
                                         .clicked()
+                                        {
+                                            self.muted
+                                                .store(!muted, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                        if show_download
+                                            && icon_button_glyph(
+                                                ui,
+                                                &t,
+                                                "download",
+                                                40.0,
+                                                21.0,
+                                                1.6,
+                                                false,
+                                                "Download current SID file…",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.download_current_sid();
+                                        }
+                                        // Sized to match the prev/next transport
+                                        // arrows: same glyph box and stroke.
+                                        if icon_button_glyph(
+                                            ui,
+                                            &t,
+                                            "plus",
+                                            40.0,
+                                            21.0,
+                                            1.6,
+                                            false,
+                                            "Add current track to playlist",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.add_current_to_playlist();
+                                        }
+                                    });
+
+                                    // Last Kokoro rendered announcement, erasing the old
+                                    // one backwards and typing the new one forwards.
+                                    let announce_text = self.dj.last_announce().map(str::to_string);
+                                    if self.dj.enabled()
+                                        && self.dj.model_path().is_some()
+                                        && announce_text.is_some()
                                     {
-                                        self.download_current_sid();
+                                        self.dj_announce_anim.update(announce_text.as_deref());
+                                        let shown = self.dj_announce_anim.visible();
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("Last DJ Announce")
+                                                .font(theme::semibold(10.5))
+                                                .color(t.text_faint),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(shown)
+                                                    .font(theme::regular(11.5))
+                                                    .color(t.text_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    } else {
+                                        self.dj_announce_anim.reset();
                                     }
-                                    // Sized to match the prev/next transport
-                                    // arrows: same glyph box and stroke.
-                                    if icon_button_glyph(
-                                        ui,
-                                        &t,
-                                        "plus",
-                                        40.0,
-                                        21.0,
-                                        1.6,
-                                        false,
-                                        "Add current track to playlist",
-                                    )
-                                    .clicked()
+
+                                    // STIL comment for the active HVSC track, shown
+                                    // under its own "STIL Comment" header as a 16 px
+                                    // vertically bobbing scrolling marquee.
+                                    if let Some(comment) = self.cached_stil_marquee_text.as_deref()
                                     {
-                                        self.add_current_to_playlist();
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("STIL Comment")
+                                                .font(theme::semibold(10.5))
+                                                .color(t.text_faint),
+                                        );
+                                        let (marquee_rect, _resp) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 16.0),
+                                            Sense::hover(),
+                                        );
+                                        let painter = ui.painter();
+                                        paint_stil_comment_marquee(
+                                            &painter,
+                                            marquee_rect,
+                                            comment,
+                                            self.stil_marquee_started_at.elapsed().as_secs_f32(),
+                                            t.text_muted,
+                                        );
                                     }
                                 });
-
-                                // Last Kokoro rendered announcement, erasing the old
-                                // one backwards and typing the new one forwards.
-                                let announce_text = self.dj.last_announce().map(str::to_string);
-                                if self.dj.enabled()
-                                    && self.dj.model_path().is_some()
-                                    && announce_text.is_some()
-                                {
-                                    self.dj_announce_anim.update(announce_text.as_deref());
-                                    let shown = self.dj_announce_anim.visible();
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new("Last DJ Announce")
-                                            .font(theme::semibold(10.5))
-                                            .color(t.text_faint),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(shown)
-                                                .font(theme::regular(11.5))
-                                                .color(t.text_muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                } else {
-                                    self.dj_announce_anim.reset();
-                                }
-
-                                // STIL comment for the active HVSC track, shown
-                                // under its own "STIL Comment" header as a 16 px
-                                // vertically bobbing scrolling marquee.
-                                if let Some(comment) = self.cached_stil_marquee_text.as_deref() {
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new("STIL Comment")
-                                            .font(theme::semibold(10.5))
-                                            .color(t.text_faint),
-                                    );
-                                    let (marquee_rect, _resp) = ui.allocate_exact_size(
-                                        vec2(ui.available_width(), 16.0),
-                                        Sense::hover(),
-                                    );
-                                    let painter = ui.painter();
-                                    paint_stil_comment_marquee(
-                                        &painter,
-                                        marquee_rect,
-                                        comment,
-                                        self.stil_marquee_started_at.elapsed().as_secs_f32(),
-                                        t.text_muted,
-                                    );
-                                }
-                            });
-                        })
-                        .response;
-                    ui.add_space(side_gutter);
-                    response.rect.height()
-                })
-                .inner;
+                            })
+                            .response;
+                        ui.add_space(side_gutter);
+                        response.rect.height()
+                    })
+                    .inner;
                 self.player_card_height = card_height;
                 ui.add_space(top_gutter);
             });
@@ -2625,18 +3013,162 @@ impl SidcraftApp {
                     }
                     let submitted = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if primary_button(ui, &t, "Search").clicked() || submitted {
-                        self.start_hvsc_search();
+                        if self.hvsc_advanced_search {
+                            self.start_hvsc_advanced_search();
+                        } else {
+                            self.start_hvsc_search();
+                        }
                     }
                     if !self.hvsc_search_results.is_empty() && secondary_button(ui, &t, "Browse").clicked() {
                         self.hvsc_search_results.clear();
+                        self.hvsc_advanced_search_completed = false;
                     }
                 });
+
+                ui.checkbox(&mut self.hvsc_advanced_search, "Advanced search");
+                if self.hvsc_advanced_search {
+                    egui::Frame::NONE
+                        .fill(t.card)
+                        .stroke(Stroke::new(1.0_f32, t.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Use Random List filters")
+                                    .font(theme::medium(12.0))
+                                    .color(t.text),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.random_collections.demos, "Demos");
+                                ui.checkbox(&mut self.random_collections.games, "Games");
+                                ui.checkbox(&mut self.random_collections.musicians, "Musicians");
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Header filters (local HVSC folder)")
+                                    .font(theme::medium(11.5))
+                                    .color(t.text),
+                            );
+                            let local = self.has_local_hvsc();
+                            ui.add_enabled_ui(local, |ui| {
+                                ui.horizontal(|ui| {
+                                    let composer_text = if self.random_composer.is_empty() {
+                                        "Any composer".to_string()
+                                    } else {
+                                        self.random_composer.clone()
+                                    };
+                                    egui::ComboBox::from_id_salt("hvsc-advanced-composer")
+                                        .width(120.0)
+                                        .selected_text(composer_text)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.random_composer,
+                                                String::new(),
+                                                "Any composer",
+                                            );
+                                            for letter in 'A'..='Z' {
+                                                let value = letter.to_string();
+                                                ui.selectable_value(
+                                                    &mut self.random_composer,
+                                                    value.clone(),
+                                                    value,
+                                                );
+                                            }
+                                        });
+                                    ui.label(
+                                        RichText::new("Year")
+                                            .font(theme::medium(12.0))
+                                            .color(t.text),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.random_year)
+                                            .hint_text("e.g. 1985-1995")
+                                            .desired_width(110.0),
+                                    );
+                                    let chip_text = match self.random_chip_filter {
+                                        2 => "2SID",
+                                        3 => "3SID",
+                                        _ => "Any chips",
+                                    };
+                                    egui::ComboBox::from_id_salt("hvsc-advanced-chips")
+                                        .width(100.0)
+                                        .selected_text(chip_text)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.random_chip_filter,
+                                                0,
+                                                "Any chips",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.random_chip_filter,
+                                                2,
+                                                "2SID",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.random_chip_filter,
+                                                3,
+                                                "3SID",
+                                            );
+                                        });
+                                });
+                                ui.horizontal(|ui| {
+                                    let mut any_format =
+                                        !self.random_format_psid && !self.random_format_rsid;
+                                    if ui.checkbox(&mut any_format, "Any format").changed()
+                                        && any_format
+                                    {
+                                        self.random_format_psid = false;
+                                        self.random_format_rsid = false;
+                                    }
+                                    ui.checkbox(&mut self.random_format_psid, "PSID");
+                                    ui.checkbox(&mut self.random_format_rsid, "RSID");
+                                    let video_text = match self.random_video {
+                                        1 => "PAL",
+                                        2 => "NTSC",
+                                        _ => "Any video",
+                                    };
+                                    egui::ComboBox::from_id_salt("hvsc-advanced-video")
+                                        .width(100.0)
+                                        .selected_text(video_text)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut self.random_video,
+                                                0,
+                                                "Any video",
+                                            );
+                                            ui.selectable_value(&mut self.random_video, 1, "PAL");
+                                            ui.selectable_value(&mut self.random_video, 2, "NTSC");
+                                        });
+                                });
+                            });
+                            if !local {
+                                ui.label(
+                                    RichText::new(
+                                        "Header filters need a local HVSC folder. Add one in Settings.",
+                                    )
+                                    .font(theme::regular(11.0))
+                                    .color(t.text_faint),
+                                );
+                            }
+                            if let Some(error) = &self.hvsc_search_error {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(error)
+                                        .font(theme::regular(11.5))
+                                        .color(t.accent_text),
+                                );
+                            }
+                        });
+                }
 
                 ui.add_space(8.0);
                 if !self.hvsc_search_results.is_empty() {
                     ui.horizontal(|ui| {
                         let count = self.hvsc_search_results.len();
-                        let summary = if count >= 100 {
+                        let summary = if self.hvsc_advanced_search {
+                            format!("{count} results · double-click to play")
+                        } else if count >= 100 {
                             "first 100 results · double-click to play".to_string()
                         } else {
                             format!("{count} results · double-click to play")
@@ -2646,6 +3178,17 @@ impl SidcraftApp {
                                 .font(theme::regular(11.5))
                                 .color(t.text_muted),
                         );
+                        if secondary_button(ui, &t, "Create playlist").clicked() {
+                            let query = self.hvsc_search_query.trim();
+                            self.new_playlist_name = if query.is_empty() {
+                                "HVSC Search Results".into()
+                            } else {
+                                format!("HVSC - {query}")
+                            };
+                            self.new_playlist_error = None;
+                            self.new_playlist_from_hvsc_results = true;
+                            self.show_new_playlist = true;
+                        }
                     });
                     ui.add_space(4.0);
                     let mut play_path = None;
@@ -2668,6 +3211,15 @@ impl SidcraftApp {
                     if let Some(path) = play_path {
                         self.hvsc_fetch(&path);
                     }
+                    return;
+                }
+
+                if self.hvsc_advanced_search_completed {
+                    ui.label(
+                        RichText::new("No tunes match the selected advanced search filters.")
+                            .font(theme::regular(12.0))
+                            .color(t.text_muted),
+                    );
                     return;
                 }
 
@@ -4865,5 +5417,3 @@ mod tests {
         assert!(envelope_states.iter().all(|history| !history.is_empty()));
     }
 }
-
-
