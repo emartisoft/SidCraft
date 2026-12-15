@@ -2,6 +2,8 @@
 
 SidCraft is a Rust-based desktop player for Commodore 64 SID music files in PSID and RSID formats. Because it emulates the SID chip's audio itself, local files can be played without an internet connection. The built-in HVSC browser, however, requires a connection to an online HVSC mirror.
 
+[![Donate](https://img.shields.io/badge/Donate-Gumroad-ff90e8?style=for-the-badge&logo=gumroad&logoColor=black)](https://c64kernal.gumroad.com/coffee)
+
 ## Features
 
 - Open SID files, switch between subsongs, and open files from the OS (Open with, Finder, file manager, or command line). Only one instance runs: opening another file replaces the tune in the open window.
