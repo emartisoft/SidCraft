@@ -3035,7 +3035,7 @@ impl SidcraftApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(
-                                RichText::new("Use Random List filters")
+                                RichText::new("Collections")
                                     .font(theme::medium(12.0))
                                     .color(t.text),
                             );
