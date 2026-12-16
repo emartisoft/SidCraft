@@ -23,6 +23,7 @@ mod viz;
 mod window_alpha;
 
 use csdb::SidRelease;
+use chrono::{Local, NaiveDateTime};
 use eframe::egui;
 use engine::audio::AudioOutput;
 use engine::config::Config;
@@ -64,6 +65,32 @@ fn track_end_fade(elapsed: Duration, timeout: Duration) -> f32 {
     }
     let remaining = timeout.saturating_sub(elapsed).as_secs_f32();
     (remaining / TRACK_END_FADE_SECS).clamp(0.0, 1.0)
+}
+
+fn format_sleep_timer_remaining(deadline: Instant, now: Instant) -> String {
+    let mut seconds = deadline.saturating_duration_since(now).as_secs();
+    let days = seconds / 86_400;
+    seconds %= 86_400;
+    let hours = seconds / 3_600;
+    seconds %= 3_600;
+    let minutes = seconds / 60;
+    let seconds = seconds % 60;
+
+    if days > 0 {
+        format!(
+            "Sleep timer: {} day{} {:02}:{:02}:{:02} remaining",
+            days,
+            if days == 1 { "" } else { "s" },
+            hours,
+            minutes,
+            seconds
+        )
+    } else {
+        format!(
+            "Sleep timer: {:02}:{:02}:{:02} remaining",
+            hours, minutes, seconds
+        )
+    }
 }
 
 /// The primary views of the shell. The Home view is the equivalent of PdfCraft's
@@ -283,6 +310,20 @@ pub enum RepeatMode {
     Off,
     /// Restart the current subsong when it ends.
     One,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SleepTimerMode {
+    #[default]
+    Duration,
+    DateTime,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SleepTimerAction {
+    #[default]
+    StopPlayback,
+    CloseApplication,
 }
 
 impl RepeatMode {
@@ -1015,6 +1056,18 @@ pub struct SidcraftApp {
     pub shuffle: bool,
     pub repeat_mode: RepeatMode,
 
+    // Playlist sleep timer
+    pub show_sleep_timer_dialog: bool,
+    pub sleep_timer_mode: SleepTimerMode,
+    pub sleep_timer_action: SleepTimerAction,
+    pub sleep_timer_hours: u32,
+    pub sleep_timer_minutes: u32,
+    pub sleep_timer_seconds: u32,
+    pub sleep_timer_date: String,
+    pub sleep_timer_time: String,
+    pub sleep_timer_deadline: Option<Instant>,
+    pub sleep_timer_error: Option<String>,
+
     // HVSC Browser
     hvsc_browser: HvscBrowser,
     hvsc_search_query: String,
@@ -1598,6 +1651,18 @@ impl SidcraftApp {
             hvsc_download_rx: None,
             shuffle: false,
             repeat_mode: RepeatMode::Off,
+            show_sleep_timer_dialog: false,
+            sleep_timer_mode: SleepTimerMode::Duration,
+            sleep_timer_action: SleepTimerAction::StopPlayback,
+            sleep_timer_hours: 0,
+            sleep_timer_minutes: 30,
+            sleep_timer_seconds: 0,
+            sleep_timer_date: Local::now().format("%Y-%m-%d").to_string(),
+            sleep_timer_time: (Local::now() + chrono::Duration::minutes(30))
+                .format("%H:%M")
+                .to_string(),
+            sleep_timer_deadline: None,
+            sleep_timer_error: None,
             hvsc_browser,
             hvsc_search_query: String::new(),
             hvsc_search_results: Vec::new(),
@@ -2623,6 +2688,63 @@ impl SidcraftApp {
         };
     }
 
+    pub fn cancel_sleep_timer(&mut self) {
+        self.sleep_timer_deadline = None;
+    }
+
+    pub fn start_sleep_timer(&mut self) -> Result<(), String> {
+        let now = Local::now();
+        let deadline = match self.sleep_timer_mode {
+            SleepTimerMode::Duration => {
+                let total = self.sleep_timer_hours as u64 * 3600
+                    + self.sleep_timer_minutes as u64 * 60
+                    + self.sleep_timer_seconds as u64;
+                if total == 0 {
+                    return Err("Set a duration greater than zero.".to_string());
+                }
+                Instant::now() + Duration::from_secs(total)
+            }
+            SleepTimerMode::DateTime => {
+                let value = format!(
+                    "{} {}",
+                    self.sleep_timer_date.trim(),
+                    self.sleep_timer_time.trim()
+                );
+                let target = NaiveDateTime::parse_from_str(&value, "%Y-%m-%d %H:%M")
+                    .map_err(|_| "Use date YYYY-MM-DD and time HH:MM.".to_string())?;
+                let local_target = target
+                    .and_local_timezone(Local)
+                    .single()
+                    .ok_or_else(|| "The selected date and time is not valid locally.".to_string())?;
+                let remaining = local_target
+                    .signed_duration_since(now)
+                    .to_std()
+                    .map_err(|_| "The selected date and time must be in the future.".to_string())?;
+                Instant::now() + remaining
+            }
+        };
+
+        self.sleep_timer_deadline = Some(deadline);
+        Ok(())
+    }
+
+    pub fn handle_sleep_timer(&mut self, ctx: &egui::Context) {
+        let expired = self
+            .sleep_timer_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if !expired {
+            return;
+        }
+
+        self.sleep_timer_deadline = None;
+        match self.sleep_timer_action {
+            SleepTimerAction::StopPlayback => self.stop_playback(),
+            SleepTimerAction::CloseApplication => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
     /// Enables or disables DJ announcements from either the transport row or
     /// Settings, keeping the controller and the persisted preference in sync.
     pub fn set_dj_enabled(&mut self, enabled: bool) {
@@ -2651,6 +2773,7 @@ impl SidcraftApp {
             let path_str = path.to_string_lossy().to_string();
             match SidFile::load(&path) {
                 Ok(sid) => {
+                    self.cancel_sleep_timer();
                     if self.playlist.add(&path_str, None) {
                         self.save_playlist();
                     }
@@ -2672,6 +2795,7 @@ impl SidcraftApp {
             self.switch_playlist(path);
             return;
         }
+        self.cancel_sleep_timer();
         let path_str = path.to_string_lossy().to_string();
         match SidFile::load(&path) {
             Ok(sid) => {
@@ -2959,6 +3083,7 @@ impl SidcraftApp {
         if path == self.playlist_path {
             return;
         }
+        self.cancel_sleep_timer();
         match Playlist::load(&path) {
             Ok(playlist) => {
                 self.playlist = playlist;
@@ -3904,6 +4029,7 @@ impl SidcraftApp {
         if path == self.playlist_path {
             return;
         }
+        self.cancel_sleep_timer();
         match Playlist::load(&path) {
             Ok(loaded) => {
                 self.playlist = loaded;
@@ -4184,6 +4310,7 @@ impl SidcraftApp {
                     subsong,
                     ..
                 } => {
+                    self.cancel_sleep_timer();
                     // Playing a tune from the HVSC browser must not touch the
                     // playlist: only explicit user actions should add tracks.
                     // Keep the browser open as well; the Player tab is one click
@@ -4283,6 +4410,7 @@ impl SidcraftApp {
         let Some(entry) = self.library.history.get(index).cloned() else {
             return;
         };
+        self.cancel_sleep_timer();
         let mirror = self.hvsc_browser.base_url.clone();
         match playlist::fetch_sid_bytes_with_fallback(&entry.path, &mirror) {
             Ok(bytes) => match SidFile::parse(&bytes) {
@@ -6021,7 +6149,8 @@ fn main() -> eframe::Result<()> {
 mod tests {
     use super::{
         DjAnnounceAnimation, hvsc_sid_path, playlist_rows_for_query, playlist_search_indices,
-        sid_download_filename, sid_source_is_from_hvsc_mirror, track_end_fade,
+        format_sleep_timer_remaining, sid_download_filename, sid_source_is_from_hvsc_mirror,
+        track_end_fade,
         unique_export_filename,
     };
     use crate::engine::export::ExportFormat;
@@ -6266,5 +6395,25 @@ mod tests {
         assert!((track_end_fade(Duration::from_secs(38), timeout) - 1.0).abs() < 1e-6);
         assert!((track_end_fade(Duration::from_secs(39), timeout) - 0.5).abs() < 1e-6);
         assert_eq!(track_end_fade(Duration::from_secs(41), timeout), 0.0);
+    }
+
+    #[test]
+    fn sleep_timer_formats_without_days() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(765);
+        assert_eq!(
+            format_sleep_timer_remaining(deadline, now),
+            "Sleep timer: 00:12:45 remaining"
+        );
+    }
+
+    #[test]
+    fn sleep_timer_formats_days_and_pluralizes() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(86_400 + 765);
+        assert_eq!(
+            format_sleep_timer_remaining(deadline, now),
+            "Sleep timer: 1 day 00:12:45 remaining"
+        );
     }
 }

@@ -2,7 +2,143 @@
 // Copyright (c) 2026 Emarti
 
 use super::*;
+use crate::{SleepTimerAction, SleepTimerMode};
 impl SidcraftApp {
+    pub(super) fn sleep_timer_window(&mut self, ctx: &egui::Context) {
+        let t = Tokens::get(ctx);
+        let mut open = self.show_sleep_timer_dialog;
+        let mut start = false;
+
+        egui::Window::new("Sleep timer")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(20)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(390.0);
+                ui.label(
+                    RichText::new("Sleep timer")
+                        .font(theme::semibold(16.0))
+                        .color(t.text),
+                );
+                ui.label(
+                    RichText::new("The timer stops when the current playlist is left.")
+                        .font(theme::regular(11.5))
+                        .color(t.text_muted),
+                );
+                ui.add_space(12.0);
+
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.sleep_timer_mode,
+                        SleepTimerMode::Duration,
+                        "After duration",
+                    );
+                    ui.radio_value(
+                        &mut self.sleep_timer_mode,
+                        SleepTimerMode::DateTime,
+                        "Until date and time",
+                    );
+                });
+                ui.add_space(8.0);
+
+                match self.sleep_timer_mode {
+                    SleepTimerMode::Duration => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Hours").color(t.text_muted));
+                            ui.add(
+                                egui::DragValue::new(&mut self.sleep_timer_hours)
+                                    .range(0..=999)
+                                    .speed(1),
+                            );
+                            ui.label(RichText::new("Minutes").color(t.text_muted));
+                            ui.add(
+                                egui::DragValue::new(&mut self.sleep_timer_minutes)
+                                    .range(0..=59)
+                                    .speed(1),
+                            );
+                            ui.label(RichText::new("Seconds").color(t.text_muted));
+                            ui.add(
+                                egui::DragValue::new(&mut self.sleep_timer_seconds)
+                                    .range(0..=59)
+                                    .speed(1),
+                            );
+                        });
+                    }
+                    SleepTimerMode::DateTime => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Date").color(t.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sleep_timer_date)
+                                    .desired_width(130.0)
+                                    .hint_text("YYYY-MM-DD"),
+                            );
+                            ui.label(RichText::new("Time").color(t.text_muted));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.sleep_timer_time)
+                                    .desired_width(85.0)
+                                    .hint_text("HH:MM"),
+                            );
+                        });
+                    }
+                }
+
+                ui.add_space(12.0);
+                ui.label(RichText::new("When the timer expires").color(t.text));
+                ui.horizontal(|ui| {
+                    ui.radio_value(
+                        &mut self.sleep_timer_action,
+                        SleepTimerAction::StopPlayback,
+                        "Stop playback",
+                    );
+                    ui.radio_value(
+                        &mut self.sleep_timer_action,
+                        SleepTimerAction::CloseApplication,
+                        "Close application",
+                    );
+                });
+
+                ui.add_space(12.0);
+                if let Some(message) = &self.sleep_timer_error {
+                    ui.label(
+                        RichText::new(message)
+                            .font(theme::regular(11.5))
+                            .color(t.accent_text),
+                    );
+                    ui.add_space(8.0);
+                }
+
+                ui.horizontal(|ui| {
+                    if primary_button(ui, &t, "Start timer").clicked() {
+                        start = true;
+                    }
+                    if secondary_button(ui, &t, "Cancel").clicked() {
+                        self.show_sleep_timer_dialog = false;
+                    }
+                });
+            });
+
+        if start {
+            match self.start_sleep_timer() {
+                Ok(()) => {
+                    self.sleep_timer_error = None;
+                    self.show_sleep_timer_dialog = false;
+                }
+                Err(message) => self.sleep_timer_error = Some(message),
+            }
+        }
+        if !open {
+            self.show_sleep_timer_dialog = false;
+        }
+    }
+
     pub(super) fn new_playlist_window(&mut self, ctx: &egui::Context) {
         let t = Tokens::get(ctx);
         let mut open = self.show_new_playlist;

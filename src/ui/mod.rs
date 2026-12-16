@@ -29,6 +29,7 @@ use crate::engine::playlist::playlist_display_name;
 use crate::engine::sid_file::SidFile;
 use crate::theme::{self, AccentColor, ThemeKind, ThemePreference, Tokens};
 use crate::visuals::SPECTROGRAM_COLUMNS;
+use crate::format_sleep_timer_remaining;
 use crate::{
     ConfirmAction, ConnectTab, ExportJob, ExportTab, PlaylistDownloadProgress, SidcraftApp,
     StilCommentDialog, UpdatePhase, View, VizMode, detect_lan_ip, playlist_rows_for_query,
@@ -146,6 +147,7 @@ impl eframe::App for SidcraftApp {
         self.handle_dj_download_progress();
         self.handle_hvsc_download_progress();
         self.handle_seek();
+        self.handle_sleep_timer(ctx);
         self.poll_dj();
         self.handle_remote_commands();
         self.handle_update_async();
@@ -382,6 +384,9 @@ impl eframe::App for SidcraftApp {
             if self.show_new_playlist {
                 self.new_playlist_window(ctx);
             }
+            if self.show_sleep_timer_dialog {
+                self.sleep_timer_window(ctx);
+            }
             if self.show_rename_playlist {
                 self.rename_playlist_window(ctx);
             }
@@ -431,6 +436,10 @@ impl eframe::App for SidcraftApp {
         } else if (!self.paused && self.sid_file.name.is_empty() == false) || self.seeking {
             // ~40 FPS for smooth meters, scopes and elapsed time while playing.
             ctx.request_repaint_after(Duration::from_millis(25));
+        } else if self.sleep_timer_deadline.is_some() {
+            // Refresh the timer text once per second without slowing the
+            // real-time playback/visualisation repaint path.
+            ctx.request_repaint_after(Duration::from_secs(1));
         } else if self.dj_announce_anim.is_animating()
             || (self.cached_stil_marquee_text.is_some()
                 && self.view == View::Player
@@ -2685,6 +2694,23 @@ impl SidcraftApp {
                         .font(theme::regular(11.5))
                         .color(t.text_muted),
                 );
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let timer_label = match self.sleep_timer_deadline {
+                        Some(deadline) => format_sleep_timer_remaining(deadline, Instant::now()),
+                        None => "Sleep timer: Off".to_string(),
+                    };
+                    if secondary_button(ui, &t, &timer_label).clicked() {
+                        self.sleep_timer_error = None;
+                        self.show_sleep_timer_dialog = true;
+                    }
+                    if self.sleep_timer_deadline.is_some()
+                        && secondary_button(ui, &t, "Turn Off").clicked()
+                    {
+                        self.cancel_sleep_timer();
+                    }
+                });
 
                 ui.add_space(8.0);
                 let track_count = self.playlist.len();
