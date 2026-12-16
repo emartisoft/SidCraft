@@ -11,6 +11,7 @@ mod csdb;
 mod engine;
 mod favourites;
 mod media;
+mod manual;
 mod player;
 mod startup;
 mod stream;
@@ -78,6 +79,7 @@ pub enum View {
     Export,
     Connect,
     Settings,
+    Manual,
 }
 
 /// Active tab inside the `Connect` panel.
@@ -136,6 +138,7 @@ impl View {
             Self::Export => "Export",
             Self::Connect => "Connect",
             Self::Settings => "Settings",
+            Self::Manual => "Manual",
         }
     }
 
@@ -150,6 +153,7 @@ impl View {
             Self::Export => "save",
             Self::Connect => "wifi",
             Self::Settings => "gear",
+            Self::Manual => "book",
         }
     }
 
@@ -164,6 +168,7 @@ impl View {
             Self::Export => "Render a tune, SID file or playlist to WAV, FLAC or MP3",
             Self::Connect => "LAN audio stream and remote control URLs",
             Self::Settings => "Appearance, audio and emulation",
+            Self::Manual => "Read the SidCraft end-user manual",
         }
     }
 }
@@ -287,7 +292,9 @@ impl RepeatMode {
 }
 
 /// Smallest size of the full shell window.
-const MIN_WINDOW_SIZE: [f32; 2] = [760.0, 520.0];
+/// This keeps the complete mode-bar strip (Player through Manual),
+/// search field and right-side controls visible without overlap.
+const MIN_WINDOW_SIZE: [f32; 2] = [1180.0, 620.0];
 /// Effectively unconstrained maximum while the full shell is open.
 const FULL_MAX_SIZE: [f32; 2] = [16384.0, 16384.0];
 /// Size used the first time the mini player is opened.
@@ -4935,8 +4942,13 @@ impl SidcraftApp {
                 _ => None,
             })
             .unwrap_or(egui::pos2(80.0, 80.0));
+        let full_size = size.unwrap_or(egui::vec2(MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1]));
+        let full_size = egui::vec2(
+            full_size.x.clamp(MIN_WINDOW_SIZE[0], FULL_MAX_SIZE[0]),
+            full_size.y.clamp(MIN_WINDOW_SIZE[1], FULL_MAX_SIZE[1]),
+        );
         self.mini_restore = Some(MiniRestore {
-            inner_size: size.unwrap_or(egui::vec2(MIN_WINDOW_SIZE[0], MIN_WINDOW_SIZE[1])),
+            inner_size: full_size,
             outer_pos: full_pos,
             maximized: maximized.unwrap_or(false),
         });
@@ -4995,7 +5007,13 @@ impl SidcraftApp {
             return;
         }
         self.mini_mode = false;
-        let restore = self.mini_restore.take();
+        let restore = self.mini_restore.take().map(|restore| MiniRestore {
+            inner_size: egui::vec2(
+                restore.inner_size.x.clamp(MIN_WINDOW_SIZE[0], FULL_MAX_SIZE[0]),
+                restore.inner_size.y.clamp(MIN_WINDOW_SIZE[1], FULL_MAX_SIZE[1]),
+            ),
+            ..restore
+        });
         // Keep geometry recording suspended until the full shell's bounds are
         // actually reported; otherwise the mini size gets saved as the full
         // window size (and the shell comes back at the wrong size). On Wayland
@@ -5950,8 +5968,8 @@ fn main() -> eframe::Result<()> {
         // becomes the WM_CLASS (`StartupWMClass` in the desktop file).
         .with_app_id("sidcraft")
         .with_inner_size([
-            config.window_width.unwrap_or(1180.0),
-            config.window_height.unwrap_or(760.0),
+            config.window_width.unwrap_or(1180.0).max(MIN_WINDOW_SIZE[0]),
+            config.window_height.unwrap_or(760.0).max(MIN_WINDOW_SIZE[1]),
         ])
         .with_min_inner_size(MIN_WINDOW_SIZE)
         // Required for the mini player's opacity setting: the OpenGL surface

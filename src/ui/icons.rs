@@ -219,6 +219,18 @@ pub(super) fn paint_icon(painter: &egui::Painter, rect: Rect, name: &str, color:
                 painter.add(egui::Shape::line(pts, stroke));
             }
         }
+        "book" => {
+            let spine = r.left() + s * 0.14;
+            let mid = c.x;
+            line(pos2(spine, r.top() + s * 0.12), pos2(spine, r.bottom() - s * 0.12));
+            line(pos2(spine, r.top() + s * 0.12), pos2(mid - s * 0.04, r.top() + s * 0.18));
+            line(pos2(mid - s * 0.04, r.top() + s * 0.18), pos2(mid - s * 0.04, r.bottom() - s * 0.06));
+            line(pos2(spine, r.bottom() - s * 0.12), pos2(mid - s * 0.04, r.bottom() - s * 0.06));
+            line(pos2(mid + s * 0.04, r.top() + s * 0.18), pos2(r.right() - s * 0.12, r.top() + s * 0.12));
+            line(pos2(mid + s * 0.04, r.top() + s * 0.18), pos2(mid + s * 0.04, r.bottom() - s * 0.06));
+            line(pos2(r.right() - s * 0.12, r.top() + s * 0.12), pos2(r.right() - s * 0.12, r.bottom() - s * 0.12));
+            line(pos2(mid + s * 0.04, r.bottom() - s * 0.06), pos2(r.right() - s * 0.12, r.bottom() - s * 0.12));
+        }
         "gear" | "settings" => {
             painter.circle_stroke(c, s * 0.25, stroke);
             for i in 0..8 {

@@ -797,6 +797,7 @@ impl SidcraftApp {
                         View::Export,
                         View::Connect,
                         View::Settings,
+                        View::Manual,
                     ] {
                         if mode_tab(ui, &t, view.label(), self.view == view).clicked() {
                             self.view = view;
@@ -966,6 +967,7 @@ impl SidcraftApp {
                 View::Export,
                 View::Connect,
                 View::Settings,
+                View::Manual,
             ] {
                 if ui
                     .add(egui::Button::new(view.label()).selected(self.view == view))
@@ -1189,6 +1191,18 @@ impl SidcraftApp {
                         {
                             self.view = View::Settings;
                         }
+                        if tool_row(
+                            ui,
+                            &t,
+                            "book",
+                            "Manual",
+                            "SidCraft user guide",
+                            self.view == View::Manual,
+                        )
+                        .clicked()
+                        {
+                            self.view = View::Manual;
+                        }
 
                         ui.add_space(8.0);
                         ui.separator();
@@ -1363,6 +1377,18 @@ impl SidcraftApp {
                     .clicked()
                     {
                         self.view = View::Settings;
+                    }
+                    if icon_button(
+                        ui,
+                        &t,
+                        "book",
+                        34.0,
+                        self.view == View::Manual,
+                        "Manual",
+                    )
+                    .clicked()
+                    {
+                        self.view = View::Manual;
                     }
                 });
 
@@ -1707,6 +1733,7 @@ impl SidcraftApp {
                 View::Export => self.export_view(ui),
                 View::Connect => self.connect_view(ui),
                 View::Settings => self.settings_view(ui),
+                View::Manual => crate::manual::manual_view(ui),
             });
     }
 
@@ -1872,6 +1899,12 @@ impl SidcraftApp {
                                     "gear",
                                     "Settings",
                                     "Theme, emulation and visualiser",
+                                ),
+                                (
+                                    View::Manual,
+                                    "book",
+                                    "Manual",
+                                    "Read the SidCraft end-user guide",
                                 ),
                             ];
                             for (view, icon, title, blurb) in cards {
