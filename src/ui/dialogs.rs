@@ -3,7 +3,421 @@
 
 use super::*;
 use crate::{SleepTimerAction, SleepTimerMode};
+use crate::engine::mystil::{MyStilEntry, timestamp_markers};
 impl SidcraftApp {
+    pub(super) fn my_stil_editor_window(&mut self, ctx: &egui::Context) {
+        let t = Tokens::get(ctx);
+        let elapsed = self.current_elapsed().as_secs();
+        let mut save = false;
+        let mut cancel = false;
+        let mut insert_timestamp = false;
+        let mut comment_edit_response = None;
+        let Some(editor) = self.my_stil_editor.as_mut() else {
+            return;
+        };
+        let is_active = self.current_source.as_deref().is_some_and(|source| {
+            crate::engine::mystil::same_track(
+                source,
+                self.current_song,
+                &editor.source,
+                editor.subsong,
+            )
+        });
+        egui::Window::new("MySTIL note")
+            .collapsible(false)
+            .movable(true)
+            .resizable(true)
+            .default_width(500.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(16)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(480.0);
+                ui.label(
+                    RichText::new(&editor.title)
+                        .font(theme::semibold(15.0))
+                        .color(t.text),
+                );
+                ui.label(
+                    RichText::new(format!("{} · subsong {}", editor.source, editor.subsong))
+                        .font(theme::regular(10.5))
+                        .color(t.text_faint),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new(
+                        "Use [mm:ss] markers in your note; each marker becomes a seek link.",
+                    )
+                    .font(theme::regular(11.0))
+                    .color(t.text_muted),
+                );
+                ui.add_space(6.0);
+                comment_edit_response = Some(
+                    egui::TextEdit::multiline(&mut editor.comment)
+                        .desired_rows(7)
+                        .desired_width(f32::INFINITY)
+                        .show(ui)
+                        .response,
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(is_active, egui::Button::new("Insert current playback time"))
+                        .clicked()
+                    {
+                        insert_timestamp = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Save").clicked() {
+                            save = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            });
+
+        let mut timestamp_inserted = false;
+        if insert_timestamp && let Some(editor) = self.my_stil_editor.as_mut() {
+            let stamp = format!("[{:02}:{:02}]", elapsed / 60, elapsed % 60);
+            if !editor.comment.is_empty() && !editor.comment.ends_with([' ', '\n', '\t']) {
+                editor.comment.push(' ');
+            }
+            editor.comment.push_str(&stamp);
+            editor.comment.push(' ');
+            timestamp_inserted = true;
+        }
+        if timestamp_inserted
+            && let (Some(editor), Some(response)) =
+                (self.my_stil_editor.as_ref(), comment_edit_response)
+        {
+            response.request_focus();
+            let mut state =
+                egui::TextEdit::load_state(ctx, response.id).unwrap_or_default();
+            let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(
+                editor.comment.chars().count(),
+            ));
+            state.cursor.set_char_range(Some(cursor));
+            egui::TextEdit::store_state(ctx, response.id, state);
+            ctx.request_repaint();
+        }
+        if save {
+            self.save_mystil_editor();
+        } else if cancel {
+            self.my_stil_editor = None;
+        }
+    }
+
+    fn render_mystil_comment(ui: &mut egui::Ui, t: &Tokens, entry: &MyStilEntry) -> Option<u64> {
+        let markers = timestamp_markers(&entry.comment);
+        let mut clicked = None;
+        let mut offset = 0;
+        ui.horizontal_wrapped(|ui| {
+            for marker in &markers {
+                if marker.start > offset {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&entry.comment[offset..marker.start])
+                                .font(theme::regular(11.5))
+                                .color(t.text_muted),
+                        )
+                        .wrap(),
+                    );
+                }
+                if ui
+                    .link(
+                        RichText::new(&entry.comment[marker.start..marker.end])
+                            .font(theme::medium(11.5))
+                            .color(t.accent),
+                    )
+                    .clicked()
+                {
+                    clicked = Some(marker.seconds);
+                }
+                offset = marker.end;
+            }
+            if offset < entry.comment.len() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&entry.comment[offset..])
+                            .font(theme::regular(11.5))
+                            .color(t.text_muted),
+                    )
+                    .wrap(),
+                );
+            }
+        });
+        clicked
+    }
+
+    pub(super) fn my_stil_view(&mut self, ui: &mut egui::Ui) {
+        let t = Tokens::get(ui.ctx());
+        let entries = self.my_stil.entries.clone();
+        let current_entry_index = self.current_source.as_deref().and_then(|source| {
+            entries.iter().position(|entry| {
+                crate::engine::mystil::same_track(
+                    &entry.source,
+                    entry.subsong,
+                    source,
+                    self.current_song,
+                )
+            })
+        });
+        let mut import_json = false;
+        let mut export_format: Option<&str> = None;
+        let mut delete_all_notes = false;
+        let mut play: Option<(String, u16, u64)> = None;
+        let mut edit: Option<(String, u16)> = None;
+        let mut delete: Option<(String, u16)> = None;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: 36,
+                        right: 36,
+                        top: 28,
+                        bottom: 28,
+                    })
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("MySTIL")
+                                .font(theme::semibold(20.0))
+                                .color(t.text),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "Personal SID notes. Click a track to play it; click [mm:ss] to seek.",
+                            )
+                            .font(theme::regular(11.5))
+                            .color(t.text_muted),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Import / merge JSON").clicked() {
+                                import_json = true;
+                            }
+                            ui.menu_button("Export", |ui| {
+                                if ui.button("Export JSON").clicked() {
+                                    export_format = Some("json");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Export TXT").clicked() {
+                                    export_format = Some("txt");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Export Markdown").clicked() {
+                                    export_format = Some("md");
+                                    ui.close_menu();
+                                }
+                            });
+                            if ui
+                                .add_enabled(
+                                    !entries.is_empty(),
+                                    egui::Button::new("Delete all notes"),
+                                )
+                                .clicked()
+                            {
+                                delete_all_notes = true;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} {}",
+                                entries.len(),
+                                if entries.len() == 1 { "note" } else { "notes" }
+                            ))
+                            .font(theme::regular(10.5))
+                            .color(t.text_muted),
+                        );
+                        let search_width = (ui.available_width() - 4.0).max(0.0);
+                        search_box(
+                            ui,
+                            &t,
+                            &mut self.my_stil_search,
+                            search_width,
+                            "Search tracks and notes…",
+                        );
+                        let query = self.my_stil_search.trim().to_lowercase();
+                        let visible_entries: Vec<_> = entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, entry)| {
+                                query.is_empty()
+                                    || entry.source.to_lowercase().contains(&query)
+                                    || entry.comment.to_lowercase().contains(&query)
+                                    || entry.subsong.to_string().contains(&query)
+                            })
+                            .collect();
+                        let visible_current_index = current_entry_index.filter(|index| {
+                            visible_entries
+                                .iter()
+                                .any(|(visible_index, _)| visible_index == index)
+                        });
+                        let scroll_to_current = visible_current_index.is_some_and(|index| {
+                            let entry = &entries[index];
+                            !self
+                                .last_mystil_scroll_target
+                                .as_ref()
+                                .is_some_and(|(source, subsong)| {
+                                    crate::engine::mystil::same_track(
+                                        source,
+                                        *subsong,
+                                        &entry.source,
+                                        entry.subsong,
+                                    )
+                                })
+                        });
+                        if visible_current_index.is_none() {
+                            self.last_mystil_scroll_target = None;
+                        }
+                        ui.add_space(8.0);
+                        ui.separator();
+
+                        if entries.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("No MySTIL notes yet.").color(t.text_muted));
+                        } else if visible_entries.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("No MySTIL notes match your search.")
+                                    .color(t.text_muted),
+                            );
+                        } else {
+                            let mut current_row_rect = None;
+                            for (index, entry) in visible_entries {
+                                let is_current = visible_current_index == Some(index);
+                                let row = egui::Frame::group(ui.style())
+                                    .fill(if is_current { t.accent_soft } else { t.panel })
+                                    .stroke(Stroke::new(
+                                        if is_current { 2.0_f32 } else { 1.0_f32 },
+                                        if is_current { t.accent } else { t.border },
+                                    ))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let title = entry
+                                                .source
+                                                .rsplit(['/', '\\'])
+                                                .next()
+                                                .unwrap_or(&entry.source);
+                                            if ui
+                                                .button(format!(
+                                                    "{} · subsong {}",
+                                                    title, entry.subsong
+                                                ))
+                                                .clicked()
+                                            {
+                                                play = Some((
+                                                    entry.source.clone(),
+                                                    entry.subsong,
+                                                    0,
+                                                ));
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if icon_button(
+                                                        ui,
+                                                        &t,
+                                                        "trash",
+                                                        26.0,
+                                                        false,
+                                                        "Delete MySTIL note",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        delete = Some((
+                                                            entry.source.clone(),
+                                                            entry.subsong,
+                                                        ));
+                                                    }
+                                                    if icon_button(
+                                                        ui,
+                                                        &t,
+                                                        "pencil",
+                                                        26.0,
+                                                        false,
+                                                        "Edit MySTIL note",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        edit = Some((
+                                                            entry.source.clone(),
+                                                            entry.subsong,
+                                                        ));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(&entry.source)
+                                                .font(theme::regular(9.5))
+                                                .color(t.text_faint),
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Created {}",
+                                                entry.formatted_created_at()
+                                            ))
+                                            .font(theme::regular(10.0))
+                                            .color(t.text_faint),
+                                        );
+                                        if let Some(seconds) =
+                                            Self::render_mystil_comment(ui, &t, entry)
+                                        {
+                                            play = Some((
+                                                entry.source.clone(),
+                                                entry.subsong,
+                                                seconds,
+                                            ));
+                                        }
+                                    });
+                                if is_current {
+                                    current_row_rect = Some(row.response.rect);
+                                }
+                                ui.add_space(6.0);
+                            }
+                            if scroll_to_current
+                                && let (Some(rect), Some(index)) =
+                                    (current_row_rect, visible_current_index)
+                            {
+                                ui.scroll_to_rect(rect, Some(Align::Center));
+                                let entry = &entries[index];
+                                self.last_mystil_scroll_target =
+                                    Some((entry.source.clone(), entry.subsong));
+                            }
+                        }
+                    });
+            });
+
+        if import_json {
+            self.import_mystil_json();
+        }
+        if let Some(format) = export_format {
+            self.export_mystil(format);
+        }
+        if let Some((source, subsong)) = edit {
+            self.open_mystil_editor(source, subsong);
+        }
+        if let Some((source, subsong)) = delete {
+            self.pending_mystil_delete = Some((source, subsong));
+            self.confirm_action = Some(ConfirmAction::DeleteMyStil);
+        }
+        if delete_all_notes {
+            self.confirm_action = Some(ConfirmAction::DeleteAllMyStil);
+        }
+        if let Some((source, subsong, seconds)) = play {
+            self.play_mystil_track(source, subsong, seconds);
+        }
+    }
+
     pub(super) fn sleep_timer_window(&mut self, ctx: &egui::Context) {
         let t = Tokens::get(ctx);
         let mut open = self.show_sleep_timer_dialog;
@@ -495,6 +909,20 @@ impl SidcraftApp {
             ConfirmAction::DeletePlaylist => format!(
                 "Delete playlist “{playlist_name}”? The .m3u file is removed from your playlist library. This cannot be undone."
             ),
+            ConfirmAction::DeleteMyStil => {
+                if let Some((source, subsong)) = &self.pending_mystil_delete {
+                    let title = source.rsplit(['/', '\\']).next().unwrap_or(source);
+                    format!(
+                        "Delete the MySTIL note for “{title}” (subsong {subsong})? This cannot be undone."
+                    )
+                } else {
+                    "Delete this MySTIL note? This cannot be undone.".to_string()
+                }
+            }
+            ConfirmAction::DeleteAllMyStil => format!(
+                "Delete all {} MySTIL notes? This cannot be undone.",
+                self.my_stil.entries.len()
+            ),
             ConfirmAction::RemoveTrack => match track_name {
                 Some(name) => {
                     format!("Remove “{name}” from playlist “{playlist_name}”?")
@@ -544,11 +972,18 @@ impl SidcraftApp {
 
         if !open || cancel {
             self.confirm_action = None;
+            self.pending_mystil_delete = None;
             return;
         }
         if confirmed {
             match action {
                 ConfirmAction::DeletePlaylist => self.delete_active_playlist(),
+                ConfirmAction::DeleteMyStil => {
+                    if let Some((source, subsong)) = self.pending_mystil_delete.take() {
+                        self.delete_mystil_entry(&source, subsong);
+                    }
+                }
+                ConfirmAction::DeleteAllMyStil => self.delete_all_mystil_entries(),
                 ConfirmAction::RemoveTrack => self.remove_playlist_track(),
                 ConfirmAction::ClearTracks => self.clear_playlist_tracks(),
             }

@@ -405,6 +405,9 @@ impl eframe::App for SidcraftApp {
             if self.stil_comment.is_some() {
                 self.stil_comment_window(ctx);
             }
+            if self.my_stil_editor.is_some() {
+                self.my_stil_editor_window(ctx);
+            }
             if self.show_update_dialog {
                 self.update_window(ctx);
             }
@@ -803,6 +806,7 @@ impl SidcraftApp {
                         View::History,
                         View::Hvsc,
                         View::RandomList,
+                        View::MyStil,
                         View::Export,
                         View::Connect,
                         View::Settings,
@@ -973,6 +977,7 @@ impl SidcraftApp {
                 View::Playlist,
                 View::Hvsc,
                 View::RandomList,
+                View::MyStil,
                 View::Export,
                 View::Connect,
                 View::Settings,
@@ -1163,6 +1168,18 @@ impl SidcraftApp {
                         .clicked()
                         {
                             self.view = View::RandomList;
+                        }
+                        if tool_row(
+                            ui,
+                            &t,
+                            "pencil",
+                            "MySTIL",
+                            "Personal SID tune notes",
+                            self.view == View::MyStil,
+                        )
+                        .clicked()
+                        {
+                            self.view = View::MyStil;
                         }
                         if tool_row(
                             ui,
@@ -1364,6 +1381,18 @@ impl SidcraftApp {
                     .clicked()
                     {
                         self.view = View::RandomList;
+                    }
+                    if icon_button(
+                        ui,
+                        &t,
+                        "pencil",
+                        34.0,
+                        self.view == View::MyStil,
+                        "MySTIL notes",
+                    )
+                    .clicked()
+                    {
+                        self.view = View::MyStil;
                     }
                     if icon_button(ui, &t, "save", 34.0, self.view == View::Export, "Export")
                         .clicked()
@@ -1660,6 +1689,36 @@ impl SidcraftApp {
                                     });
                                 }
 
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    if let Some(source) = self.current_source.clone() {
+                                        let label = if self
+                                            .my_stil
+                                            .find(&source, self.current_song)
+                                            .is_some()
+                                        {
+                                            "Add/edit MySTIL note"
+                                        } else {
+                                            "Add MySTIL note"
+                                        };
+                                        let link = ui.add(
+                                            egui::Label::new(
+                                                RichText::new(label)
+                                                    .font(theme::regular(12.0))
+                                                    .color(t.accent_text)
+                                                    .underline(),
+                                            )
+                                            .sense(Sense::click()),
+                                        );
+                                        if link
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            self.open_mystil_editor(source, self.current_song);
+                                        }
+                                    }
+                                });
+
                                 ui.add_space(16.0);
                                 section_title(ui, &t, "Voices");
                                 ui.add_space(4.0);
@@ -1730,6 +1789,9 @@ impl SidcraftApp {
     fn central(&mut self, ctx: &egui::Context) {
         let t = Tokens::get(ctx);
         let view = self.view;
+        if view != View::MyStil {
+            self.last_mystil_scroll_target = None;
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(t.pasteboard))
             .show(ctx, |ui| match view {
@@ -1742,6 +1804,7 @@ impl SidcraftApp {
                 View::Export => self.export_view(ui),
                 View::Connect => self.connect_view(ui),
                 View::Settings => self.settings_view(ui),
+                View::MyStil => self.my_stil_view(ui),
                 View::Manual => crate::manual::manual_view(ui),
             });
     }
@@ -1777,7 +1840,7 @@ impl SidcraftApp {
                                 );
                                 ui.label(
                                     RichText::new(
-                                        "A local, open-source C64 SID player and HVSC browser.",
+                                        "C64 SID player with a DJ mode, HVSC browser, and more...",
                                     )
                                     .font(theme::regular(14.0))
                                     .color(t.text_muted),
@@ -1908,6 +1971,12 @@ impl SidcraftApp {
                                     "gear",
                                     "Settings",
                                     "Theme, emulation and visualiser",
+                                ),
+                                (
+                                    View::MyStil,
+                                    "pencil",
+                                    "MySTIL",
+                                    "Personal notes for SID tunes",
                                 ),
                                 (
                                     View::Manual,
@@ -2531,6 +2600,28 @@ impl SidcraftApp {
                                             marquee_rect,
                                             comment,
                                             self.stil_marquee_started_at.elapsed().as_secs_f32(),
+                                            t.text_muted,
+                                        );
+                                    }
+                                    if let Some(comment) =
+                                        self.cached_mystil_marquee_text.as_deref()
+                                    {
+                                        ui.add_space(8.0);
+                                        ui.label(
+                                            RichText::new("MySTIL Note")
+                                                .font(theme::semibold(10.5))
+                                                .color(t.text_faint),
+                                        );
+                                        let (marquee_rect, _resp) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 16.0),
+                                            Sense::hover(),
+                                        );
+                                        let painter = ui.painter();
+                                        paint_stil_comment_marquee(
+                                            &painter,
+                                            marquee_rect,
+                                            comment,
+                                            self.mystil_marquee_started_at.elapsed().as_secs_f32(),
                                             t.text_muted,
                                         );
                                     }

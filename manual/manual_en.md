@@ -239,6 +239,14 @@ The toolbar icons provide actions for:
 
 M3U playlists are compatible with other applications. Use **Save playlist as…** to save the playlist in a selected location.
 
+### MySTIL listening notes
+
+In the Player inspector, choose **Add MySTIL note** or **Add/edit MySTIL note** to save a personal note for the current SID and subsong. Existing text opens in the editor so you can continue adding to it. Notes include their creation date and time and are stored in `MySTIL.json` in the playlist library folder.
+
+Use `[mm:ss]` markers in a note, for example `That filter sweep! [01:20]`. The Player shows the note as a scrolling MySTIL ticker. Open the **MySTIL** tab from the top bar, Tools panel or right-side rail to play a recorded track, seek directly to a timestamp, edit a note or delete it.
+
+The MySTIL panel can export JSON, plain text or Markdown from the **Export** menu. Only JSON can be imported; importing merges records by SID source and subsong, appending distinct comments to an existing note instead of creating duplicates. Use **Delete all notes** to remove every MySTIL entry after confirming the action.
+
 ---
 
 ## 8. History, ratings and play counts

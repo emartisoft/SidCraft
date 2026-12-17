@@ -6,6 +6,7 @@ pub mod export;
 pub mod hvsc;
 pub mod library;
 pub mod memory;
+pub mod mystil;
 pub mod player;
 pub mod playlist;
 pub mod sid_file;

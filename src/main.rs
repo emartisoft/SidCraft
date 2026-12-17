@@ -34,6 +34,7 @@ use engine::hvsc::{
     normalize_mirror_location,
 };
 use engine::library::Library;
+use engine::mystil::{self, MyStil, MyStilEntry};
 use engine::player::{
     FilterInfo, NoteSample, Player, PlayerError, PlayerOptions, SamplingMethod, SharedPlayer,
     VoiceInfo, lock_player, try_lock_player,
@@ -106,6 +107,7 @@ pub enum View {
     Export,
     Connect,
     Settings,
+    MyStil,
     Manual,
 }
 
@@ -165,6 +167,7 @@ impl View {
             Self::Export => "Export",
             Self::Connect => "Connect",
             Self::Settings => "Settings",
+            Self::MyStil => "MySTIL",
             Self::Manual => "Manual",
         }
     }
@@ -180,6 +183,7 @@ impl View {
             Self::Export => "save",
             Self::Connect => "wifi",
             Self::Settings => "gear",
+            Self::MyStil => "pencil",
             Self::Manual => "book",
         }
     }
@@ -195,6 +199,7 @@ impl View {
             Self::Export => "Render a tune, SID file or playlist to WAV, FLAC or MP3",
             Self::Connect => "LAN audio stream and remote control URLs",
             Self::Settings => "Appearance, audio and emulation",
+            Self::MyStil => "Personal notes for SID tunes",
             Self::Manual => "Read the SidCraft end-user manual",
         }
     }
@@ -369,6 +374,10 @@ struct PendingGeometry {
 pub enum ConfirmAction {
     /// Delete the active playlist file.
     DeletePlaylist,
+    /// Delete one MySTIL note.
+    DeleteMyStil,
+    /// Delete every MySTIL note.
+    DeleteAllMyStil,
     /// Remove the selected track from the active playlist.
     RemoveTrack,
     /// Remove every track from the active playlist.
@@ -380,6 +389,8 @@ impl ConfirmAction {
     pub const fn title(self) -> &'static str {
         match self {
             Self::DeletePlaylist => "Delete playlist",
+            Self::DeleteMyStil => "Delete MySTIL note",
+            Self::DeleteAllMyStil => "Delete all MySTIL notes",
             Self::RemoveTrack => "Remove track",
             Self::ClearTracks => "Clear playlist",
         }
@@ -495,6 +506,14 @@ impl DjAnnounceAnimation {
 /// does not push the Properties list down for every tune.
 #[derive(Clone, Debug)]
 pub struct StilCommentDialog {
+    pub title: String,
+    pub comment: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct MyStilEditor {
+    pub source: String,
+    pub subsong: u16,
     pub title: String,
     pub comment: String,
 }
@@ -1144,6 +1163,8 @@ pub struct SidcraftApp {
     /// Pre-formatted STIL marquee text (`"title, comment"` or `"comment"`),
     /// refreshed only when the track or STIL database changes.
     pub cached_stil_marquee_text: Option<String>,
+    pub cached_mystil_marquee_text: Option<String>,
+    pub mystil_marquee_started_at: Instant,
     pub left_open: bool,
     pub right_open: bool,
     /// Frameless compact player; the shell is hidden while it is active.
@@ -1174,6 +1195,13 @@ pub struct SidcraftApp {
     sid_meta_index: Option<Arc<SidMetaIndex>>,
     /// STIL comment shown in a modal dialog, when the user asks for it.
     pub stil_comment: Option<StilCommentDialog>,
+    pub my_stil: MyStil,
+    my_stil_search: String,
+    my_stil_load_error: Option<String>,
+    pub my_stil_editor: Option<MyStilEditor>,
+    last_mystil_scroll_target: Option<(String, u16)>,
+    pub pending_mystil_delete: Option<(String, u16)>,
+    pending_mystil_seek: Option<u64>,
     /// Random List filters that need a local HVSC folder to answer.
     pub random_composer: String,
     pub random_year: String,
@@ -1363,6 +1391,19 @@ impl SidcraftApp {
         let ekv_filter = config.ekv_filter;
 
         let mut startup_error = None;
+        let my_stil_path = playlist::playlists_dir().join("MySTIL.json");
+        let (my_stil, my_stil_load_error) = if my_stil_path.is_file() {
+            match MyStil::load(&my_stil_path) {
+                Ok(notes) => (notes, None),
+                Err(error) => {
+                    let message = format!("Could not load MySTIL.json: {error}");
+                    startup_error = Some(message.clone());
+                    (MyStil::default(), Some(message))
+                }
+            }
+        } else {
+            (MyStil::default(), None)
+        };
         // The library always contains a Default playlist, and the optional
         // Favourite Top 100 file follows the saved setting before it is listed.
         if let Err(_e) = favourites::sync(config.show_favourite_top_100, &active_mirror_location) {
@@ -1713,6 +1754,8 @@ impl SidcraftApp {
             dj_announce_anim: DjAnnounceAnimation::default(),
             stil_marquee_started_at: Instant::now(),
             cached_stil_marquee_text: None,
+            cached_mystil_marquee_text: None,
+            mystil_marquee_started_at: Instant::now(),
             left_open: config.left_panel,
             right_open: config.right_panel,
             mini_mode: false,
@@ -1729,6 +1772,13 @@ impl SidcraftApp {
             active_player_name: None,
             sid_meta_index: None,
             stil_comment: None,
+            my_stil,
+            my_stil_search: String::new(),
+            my_stil_load_error,
+            my_stil_editor: None,
+            last_mystil_scroll_target: None,
+            pending_mystil_delete: None,
+            pending_mystil_seek: None,
             random_composer: String::new(),
             random_year: String::new(),
             random_chip_filter: 0,
@@ -2231,9 +2281,12 @@ impl SidcraftApp {
                     drop(current);
                     self.finish_sid_load(msg.sid, msg.song, msg.source);
                 }
-                Err(PlayerError::Cancelled) => {}
+                Err(PlayerError::Cancelled) => {
+                    self.pending_mystil_seek = None;
+                }
                 Err(error) => {
                     self.paused = true;
+                    self.pending_mystil_seek = None;
                     self.set_status(format!("Load failed: {error}"));
                 }
             }
@@ -2274,6 +2327,7 @@ impl SidcraftApp {
             .pitch
             .set_sid_addresses(&self.sid_file.sid_addresses());
         self.refresh_stil_marquee_text();
+        self.refresh_mystil_marquee_text();
         // Identify the playroutine from the payload the first time a tune is
         // loaded; the signature table is static.
         if self.sidid.is_none() {
@@ -2301,12 +2355,17 @@ impl SidcraftApp {
         self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
         self.export_settings.ekv_filter = self.ekv_filter;
         self.export_settings.voice_mutes = vec![false; sid_count * 3];
+        if let Some(seconds) = self.pending_mystil_seek.take() {
+            let fraction = seconds as f32 / self.song_timeout.as_secs_f32().max(1.0);
+            self.seek_to_fraction(fraction);
+        }
     }
 
     pub fn toggle_pause(&mut self) {
         if !self.sid_load_cancel.load(Ordering::SeqCst) {
             return;
         }
+        self.pending_mystil_seek = None;
         self.cancel_seek();
         let (now_paused, was_paused) = {
             let mut p = lock_player(&self.player);
@@ -4370,6 +4429,199 @@ impl SidcraftApp {
                 None => comment,
             })
         });
+    }
+
+    pub fn active_mystil_info(&self) -> Option<&MyStilEntry> {
+        let source = self.current_source.as_deref()?;
+        self.my_stil.find(source, self.current_song)
+    }
+
+    pub fn refresh_mystil_marquee_text(&mut self) {
+        self.cached_mystil_marquee_text = self.active_mystil_info().map(|entry| {
+            entry
+                .comment
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+    }
+
+    pub fn open_mystil_editor(&mut self, source: String, subsong: u16) {
+        let existing = self.my_stil.find(&source, subsong);
+        self.my_stil_editor = Some(MyStilEditor {
+            title: extract_filename(&source),
+            comment: existing.map_or_else(String::new, |entry| entry.comment.clone()),
+            source,
+            subsong,
+        });
+    }
+
+    pub fn save_mystil_editor(&mut self) {
+        let Some(editor) = self.my_stil_editor.take() else {
+            return;
+        };
+        if editor.comment.trim().is_empty() {
+            self.my_stil_editor = Some(editor);
+            self.set_status("MySTIL note cannot be empty");
+            return;
+        }
+        let now = Local::now().to_rfc3339();
+        let previous_notes = self.my_stil.clone();
+        let previous = self.my_stil.find(&editor.source, editor.subsong).cloned();
+        let created_at = previous
+            .as_ref()
+            .map_or_else(|| now.clone(), |entry| entry.created_at.clone());
+        let updated_at = previous.as_ref().map(|_| now.clone());
+        self.my_stil.upsert(MyStilEntry {
+            source: editor.source.clone(),
+            subsong: editor.subsong,
+            comment: editor.comment.trim().to_string(),
+            created_at,
+            updated_at,
+        });
+        if let Err(error) = self.save_mystil_file() {
+            self.my_stil = previous_notes;
+            self.my_stil_editor = Some(editor);
+            self.set_status(format!("Could not save MySTIL.json: {error}"));
+        } else {
+            self.my_stil_editor = None;
+            self.mystil_marquee_started_at = Instant::now();
+            self.refresh_mystil_marquee_text();
+            self.set_status("MySTIL note saved");
+        }
+    }
+
+    fn save_mystil_file(&self) -> std::io::Result<()> {
+        if let Some(error) = &self.my_stil_load_error {
+            return Err(std::io::Error::other(format!(
+                "{error}; fix or remove the file and restart SidCraft before saving"
+            )));
+        }
+        self.my_stil
+            .save(&playlist::playlists_dir().join("MySTIL.json"))
+    }
+
+    pub fn delete_mystil_entry(&mut self, source: &str, subsong: u16) {
+        let previous = self.my_stil.clone();
+        if !self.my_stil.remove(source, subsong) {
+            return;
+        }
+        match self.save_mystil_file() {
+            Ok(()) => {
+                self.refresh_mystil_marquee_text();
+                self.set_status("MySTIL note deleted");
+            }
+            Err(error) => {
+                self.my_stil = previous;
+                self.set_status(format!("Could not save MySTIL.json: {error}"));
+            }
+        }
+    }
+
+    pub fn delete_all_mystil_entries(&mut self) {
+        if self.my_stil.entries.is_empty() {
+            return;
+        }
+        let previous = self.my_stil.clone();
+        self.my_stil.entries.clear();
+        match self.save_mystil_file() {
+            Ok(()) => {
+                self.last_mystil_scroll_target = None;
+                self.refresh_mystil_marquee_text();
+                self.set_status("All MySTIL notes deleted");
+            }
+            Err(error) => {
+                self.my_stil = previous;
+                self.set_status(format!("Could not save MySTIL.json: {error}"));
+            }
+        }
+    }
+
+    pub fn import_mystil_json(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("MySTIL JSON", &["json"])
+            .pick_file()
+        else {
+            return;
+        };
+        match MyStil::load(&path) {
+            Ok(imported) => {
+                let previous = self.my_stil.clone();
+                let count = self.my_stil.merge(imported);
+                match self.save_mystil_file() {
+                    Ok(()) => {
+                        self.refresh_mystil_marquee_text();
+                        self.set_status(format!("Merged {count} MySTIL record(s)"));
+                    }
+                    Err(error) => {
+                        self.my_stil = previous;
+                        self.set_status(format!("Could not save merged MySTIL notes: {error}"))
+                    }
+                }
+            }
+            Err(error) => self.set_status(format!("Could not import MySTIL JSON: {error}")),
+        }
+    }
+
+    pub fn export_mystil(&mut self, format: &str) {
+        let (filter, extension) = match format {
+            "json" => ("MySTIL JSON", "json"),
+            "txt" => ("Text", "txt"),
+            "md" => ("Markdown", "md"),
+            _ => return,
+        };
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter(filter, &[extension])
+            .set_file_name(format!("MySTIL.{extension}"))
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().and_then(|value| value.to_str()) != Some(extension) {
+            path.set_extension(extension);
+        }
+        let result = match format {
+            "json" => serde_json::to_string_pretty(&self.my_stil)
+                .map_err(std::io::Error::other)
+                .and_then(|contents| fs::write(&path, contents)),
+            "txt" => fs::write(&path, self.my_stil.to_text()),
+            "md" => fs::write(&path, self.my_stil.to_markdown()),
+            _ => unreachable!(),
+        };
+        match result {
+            Ok(()) => self.set_status(format!("Exported MySTIL to {}", path.display())),
+            Err(error) => self.set_status(format!("Could not export MySTIL: {error}")),
+        }
+    }
+
+    pub fn play_mystil_track(&mut self, source: String, subsong: u16, seconds: u64) {
+        self.cancel_sleep_timer();
+        if self
+            .current_source
+            .as_deref()
+            .is_some_and(|active| mystil::same_track(active, self.current_song, &source, subsong))
+        {
+            let fraction = seconds as f32 / self.song_timeout.as_secs_f32().max(1.0);
+            self.seek_to_fraction(fraction);
+            return;
+        }
+
+        if let Some(index) = self.playlist.entries.iter().position(|entry| {
+            mystil::same_track(&entry.source, subsong, &source, subsong)
+                && entry.subsong.map_or(true, |listed| listed == subsong)
+        }) {
+            self.selected_playlist_idx = index;
+        }
+
+        match playlist::fetch_sid_bytes_with_fallback(&source, &self.hvsc_browser.base_url)
+            .and_then(|bytes| SidFile::parse(&bytes).map_err(std::io::Error::other))
+        {
+            Ok(sid) => {
+                self.load_sid_direct(sid, Some(subsong), Some(source));
+                self.pending_mystil_seek = Some(seconds);
+            }
+            Err(error) => self.set_status(format!("Could not play MySTIL track: {error}")),
+        }
     }
 
     /// Sets the star rating for the loaded tune (0 clears it).
