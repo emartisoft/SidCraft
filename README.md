@@ -10,10 +10,12 @@ SidCraft is a Rust-based desktop player for Commodore 64 SID music files in PSID
 - Drag and drop SID files or M3U playlists onto the main window or mini player. Mixed SID/M3U drops are rejected.
 - Emulate C64 SID audio, including tunes that use one, two, or three SID chips. Choose the SID model and the EKV or standard MOS 6581 filter, which is remembered between sessions.
 - Play, pause, stop, and seek. Shuffle and repeat playback.
+- Set a sleep timer by duration or date and time to stop playback or close the application.
 - Create, manage, and save M3U playlists. Resume the last active playlist/track on launch (optional).
 - Browse and search an HVSC mirror by title, author, or path. Download tunes from the browser and play them. Settings can also download the complete HVSC release archive into a folder you choose, extract it with progress, and register its `C64Music` folder as the active mirror.
 - Generate random playlists from the HVSC index (5-100 tracks, from Demos, Games, and/or Musicians) and save them to the library. Filter by composer, year, chip count, PSID/RSID, and PAL/NTSC (header filters work with a local HVSC folder).
 - Show STIL metadata (title/artist/comment) and identify the SID player/routine when available.
+- Keep personal MySTIL notes for each SID and subsong, with clickable `[mm:ss]` seek markers. Search, edit, delete, import/merge JSON, and export JSON, TXT, or Markdown notes.
 - Rate tunes (1-5 stars), track play counts, and keep a play history. Starred tunes are kept in a "Rated Tunes" playlist (sorted by recent activity); 0-star tunes are removed from it.
 - Choose from visualisations including envelope, VU meter, spectrum, spectrogram, oscilloscope, piano roll, pitch graph, filter, ADSR, C64-style demo effects, a SID register view, and a 64 KB memory write heat map.
 - Use a frameless mini player (Ctrl+M) with transport controls, a progress bar, and a compact visualisation. Resize it, adjust its opacity, or set it to start on launch.
