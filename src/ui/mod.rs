@@ -1945,6 +1945,12 @@ impl SidcraftApp {
                                     "Random List",
                                     "Build a random playlist from HVSC",
                                 ),
+                                (
+                                    View::MyStil,
+                                    "pencil",
+                                    "MySTIL",
+                                    "Personal notes for SID tunes",
+                                ),
                                 (View::Export, "save", "Export", "Render to WAV, FLAC or MP3"),
                                 (
                                     View::Connect,
@@ -1957,12 +1963,6 @@ impl SidcraftApp {
                                     "gear",
                                     "Settings",
                                     "Theme, emulation and visualiser",
-                                ),
-                                (
-                                    View::MyStil,
-                                    "pencil",
-                                    "MySTIL",
-                                    "Personal notes for SID tunes",
                                 ),
                                 (
                                     View::Manual,
