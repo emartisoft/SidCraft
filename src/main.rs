@@ -959,6 +959,9 @@ pub struct SidcraftApp {
 
     // Audio stream handle
     _stream: Option<cpal::Stream>,
+    audio_fill: engine::audio::SharedAudioFill,
+    audio_device_id: String,
+    audio_device_check_at: Instant,
     /// Kokoro DJ announcer; enabled by default and driven by Settings.
     dj: engine::dj::DjController,
 
@@ -1462,6 +1465,7 @@ impl SidcraftApp {
             }
         };
         let sample_rate = audio.sample_rate;
+        let audio_device_id = audio.device_id().to_string();
         let sampling_method = SamplingMethod::ResampleTwoPass;
 
         // The DJ renderer is independent of the SID emulator: it loads Kokoro
@@ -1503,7 +1507,7 @@ impl SidcraftApp {
         let sid_count = chip_models.len();
 
         let player_audio = Arc::clone(&player);
-        let volume_state = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let volume_state = Arc::new(AtomicU32::new(config.volume.to_bits()));
         let muted_state = Arc::new(AtomicBool::new(false));
         let track_fade = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let vol_handle = Arc::clone(&volume_state);
@@ -1513,57 +1517,60 @@ impl SidcraftApp {
         let mut pcm_mixer = audio_broadcast.create_mixer(sample_rate);
         let mut dj_mono = Vec::<f32>::new();
         let mut dj_before = Vec::<f32>::new();
-        let stream = match audio.start(move |left: &mut [f32], right: &mut [f32]| {
-            let frames = left.len().min(right.len());
-            let mut paused = true;
-            if let Some(mut p) = try_lock_player(&player_audio) {
-                paused = p.is_paused();
-                p.fill_buffer_stereo(left, right);
-            } else {
-                left[..frames].fill(0.0);
-                right[..frames].fill(0.0);
-            }
-            // Mix the mono DJ voice over the music. The mixer ducks the SID
-            // output while it speaks; the resulting mono delta is applied to
-            // both stereo channels so the per-SID panning is preserved.
-            let mut speaking = false;
-            if let Ok(mut mixer) = dj_mixer.try_lock() {
-                dj_mono.resize(frames, 0.0);
-                dj_before.resize(frames, 0.0);
-                for frame in 0..frames {
-                    let mono = (left[frame] + right[frame]) * 0.5;
-                    dj_before[frame] = mono;
-                    dj_mono[frame] = mono;
+        let audio_fill: engine::audio::SharedAudioFill = Arc::new(std::sync::Mutex::new(Box::new(
+            move |left: &mut [f32], right: &mut [f32]| {
+                let frames = left.len().min(right.len());
+                let mut paused = true;
+                if let Some(mut p) = try_lock_player(&player_audio) {
+                    paused = p.is_paused();
+                    p.fill_buffer_stereo(left, right);
+                } else {
+                    left[..frames].fill(0.0);
+                    right[..frames].fill(0.0);
                 }
-                mixer.mix(&mut dj_mono, paused);
-                for frame in 0..frames {
-                    let delta = dj_mono[frame] - dj_before[frame];
-                    left[frame] = (left[frame] + delta).clamp(-0.999_5, 0.999_5);
-                    right[frame] = (right[frame] + delta).clamp(-0.999_5, 0.999_5);
+                // Mix the mono DJ voice over the music. The mixer ducks the SID
+                // output while it speaks; the resulting mono delta is applied to
+                // both stereo channels so the per-SID panning is preserved.
+                let mut speaking = false;
+                if let Ok(mut mixer) = dj_mixer.try_lock() {
+                    dj_mono.resize(frames, 0.0);
+                    dj_before.resize(frames, 0.0);
+                    for frame in 0..frames {
+                        let mono = (left[frame] + right[frame]) * 0.5;
+                        dj_before[frame] = mono;
+                        dj_mono[frame] = mono;
+                    }
+                    mixer.mix(&mut dj_mono, paused);
+                    for frame in 0..frames {
+                        let delta = dj_mono[frame] - dj_before[frame];
+                        left[frame] = (left[frame] + delta).clamp(-0.999_5, 0.999_5);
+                        right[frame] = (right[frame] + delta).clamp(-0.999_5, 0.999_5);
+                    }
+                    speaking = mixer.is_speaking();
                 }
-                speaking = mixer.is_speaking();
-            }
-            voice_active_audio.store(speaking, Ordering::Relaxed);
-            let fade = f32::from_bits(fade_handle.load(Ordering::Relaxed));
-            let vol = if muted_handle.load(Ordering::SeqCst) {
-                0.0
-            } else {
-                f32::from_bits(vol_handle.load(Ordering::Relaxed)) * fade
-            };
-            if vol != 1.0 {
-                for sample in left[..frames].iter_mut() {
-                    *sample *= vol;
+                voice_active_audio.store(speaking, Ordering::Relaxed);
+                let fade = f32::from_bits(fade_handle.load(Ordering::Relaxed));
+                let vol = if muted_handle.load(Ordering::SeqCst) {
+                    0.0
+                } else {
+                    f32::from_bits(vol_handle.load(Ordering::Relaxed)) * fade
+                };
+                if vol != 1.0 {
+                    for sample in left[..frames].iter_mut() {
+                        *sample *= vol;
+                    }
+                    for sample in right[..frames].iter_mut() {
+                        *sample *= vol;
+                    }
                 }
-                for sample in right[..frames].iter_mut() {
-                    *sample *= vol;
-                }
-            }
-            // Broadcast mixed stereo s16le PCM to HTTP stream listeners without blocking.
-            pcm_mixer.push_stereo(left, right);
-        }) {
+                // Broadcast mixed stereo s16le PCM to HTTP stream listeners without blocking.
+                pcm_mixer.push_stereo(left, right);
+            },
+        )));
+        let stream = match audio.start_shared(Arc::clone(&audio_fill)) {
             Ok(s) => Some(s),
-            Err(_e) => {
-                // eprintln!("Audio start error: {_e}");
+            Err(e) => {
+                eprintln!("Audio start error: {e}");
                 None
             }
         };
@@ -1621,6 +1628,9 @@ impl SidcraftApp {
             sampling_method,
             ekv_filter,
             _stream: stream,
+            audio_fill,
+            audio_device_id,
+            audio_device_check_at: Instant::now() + Duration::from_secs(2),
             dj,
             vu_meter: VuMeter::with_voice_count(sid_count * 3),
             voice_scopes: VoiceScopes::with_voice_count(sid_count * 3),
@@ -1867,6 +1877,45 @@ impl SidcraftApp {
     pub fn set_status(&mut self, msg: impl Into<String>) {
         self.status_message = msg.into();
         self.status_timer = Instant::now();
+    }
+
+    pub fn check_audio_output_device(&mut self) {
+        if Instant::now() < self.audio_device_check_at {
+            return;
+        }
+        self.audio_device_check_at = Instant::now() + Duration::from_secs(2);
+
+        let current_id = match AudioOutput::default_device_id() {
+            Ok(id) => id,
+            Err(error) => {
+                if self._stream.is_some() {
+                    self.set_status(format!("Could not check audio output device: {error}"));
+                }
+                return;
+            }
+        };
+        if current_id == self.audio_device_id {
+            return;
+        }
+
+        let output = match AudioOutput::probe_at(self.sample_rate) {
+            Ok(output) => output,
+            Err(error) => {
+                self.set_status(format!("Could not switch audio output device: {error}"));
+                return;
+            }
+        };
+        let new_id = output.device_id().to_string();
+        match output.start_shared(Arc::clone(&self.audio_fill)) {
+            Ok(stream) => {
+                self._stream = Some(stream);
+                self.audio_device_id = new_id;
+                self.set_status("Audio output device changed");
+            }
+            Err(error) => {
+                self.set_status(format!("Could not start audio output device: {error}"));
+            }
+        }
     }
 
     /// Persist shell preferences whenever the user changes one.
@@ -2586,10 +2635,12 @@ impl SidcraftApp {
                 }
                 player::PlayerCommand::SetVolume { level } => {
                     let clamped = level.clamp(0.0, 1.0);
+                    self.config.volume = clamped;
                     self.volume.store(clamped.to_bits(), Ordering::Relaxed);
                     if clamped > 0.0 {
                         self.muted.store(false, Ordering::SeqCst);
                     }
+                    self.config.save();
                 }
                 player::PlayerCommand::LoadPlaylist { name } => {
                     self.refresh_playlist_files();

@@ -37,6 +37,10 @@ const fn default_mini_opacity() -> f32 {
     0.9
 }
 
+const fn default_volume() -> f32 {
+    1.0
+}
+
 const fn default_dj_enabled() -> bool {
     true
 }
@@ -114,6 +118,9 @@ pub struct Config {
     /// Visualiser: `scope` or `vu`.
     #[serde(default = "default_viz_mode")]
     pub viz_mode: String,
+    /// Master output volume (0.0 - 1.0).
+    #[serde(default = "default_volume")]
+    pub volume: f32,
     /// Whether the EKV transistor-model filter is enabled (6581 chips only).
     #[serde(default)]
     pub ekv_filter: bool,
@@ -218,6 +225,7 @@ impl Default for Config {
             left_panel: true,
             right_panel: true,
             viz_mode: default_viz_mode(),
+            volume: default_volume(),
             ekv_filter: false,
             check_updates: true,
             show_favourite_top_100: true,
@@ -259,6 +267,11 @@ impl Config {
             .and_then(|p| fs::read_to_string(p).ok())
             .and_then(|s| toml::from_str(&s).ok())
             .unwrap_or_default();
+        config.volume = if config.volume.is_finite() {
+            config.volume.clamp(0.0, 1.0)
+        } else {
+            default_volume()
+        };
         for mirror in &mut config.hvsc_mirrors {
             mirror.name = mirror.name.trim().to_string();
             mirror.location = normalize_mirror_location(&mirror.location);
@@ -342,11 +355,7 @@ pub fn default_stereo_preset(sid_count: usize) -> Vec<PanPosition> {
     match sid_count {
         1 => vec![PanPosition::Center],
         2 => vec![PanPosition::Left, PanPosition::Right],
-        _ => vec![
-            PanPosition::Left,
-            PanPosition::Right,
-            PanPosition::Center,
-        ],
+        _ => vec![PanPosition::Left, PanPosition::Right, PanPosition::Center],
     }
 }
 
@@ -384,11 +393,13 @@ mod tests {
         let config: Config = toml::from_str("theme = \"dark\"\n").unwrap();
         assert_eq!(config.active_hvsc_mirror().id, 1);
         assert_eq!(config.hvsc_mirrors.len(), 2);
+        assert_eq!(config.volume, 1.0);
     }
 
     #[test]
     fn mirror_settings_round_trip_through_toml() {
         let mut config = Config::default();
+        config.volume = 0.42;
         config.hvsc_mirrors.push(HvscMirror {
             id: 3,
             name: "Local HVSC".to_string(),
@@ -400,5 +411,6 @@ mod tests {
         let loaded: Config = toml::from_str(&saved).unwrap();
         assert_eq!(loaded.hvsc_mirrors, config.hvsc_mirrors);
         assert_eq!(loaded.active_hvsc_mirror, 3);
+        assert_eq!(loaded.volume, 0.42);
     }
 }

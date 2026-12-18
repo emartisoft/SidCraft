@@ -121,6 +121,8 @@ fn paint_stil_comment_marquee(
 
 impl eframe::App for SidcraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_audio_output_device();
+
         // winit rewrites the extended window style when it applies viewport
         // commands, which drops WS_EX_LAYERED. Re-assert the OS-level alpha on
         // every mini frame so the opacity setting cannot be undone by that.
@@ -499,8 +501,8 @@ impl SidcraftApp {
     // ── mini player ─────────────────────────────────────────────────────────
 
     /// Draws the compact frameless player. The OS title bar is removed by
-    /// `enter_mini_mode`; the header strip drags the window and the button in
-    /// its corner returns to the full shell.
+    /// `enter_mini_mode`; the header strip drags the window and its buttons
+    /// return to the full shell or close the application.
     fn mini_player(&mut self, ctx: &egui::Context) {
         // Apply the opacity to the local token copy only; the rest of the
         // shell keeps its normal palette.
@@ -520,13 +522,19 @@ impl SidcraftApp {
                 // ── title block, also the window drag handle ────────────────
                 let (header_rect, header) = ui
                     .allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::click_and_drag());
-                let expand_rect = Rect::from_min_size(
+                let close_rect = Rect::from_min_size(
                     pos2(header_rect.right() - 26.0, header_rect.top() + 1.0),
                     Vec2::splat(24.0),
                 );
+                let expand_rect = Rect::from_min_size(
+                    pos2(close_rect.left() - 28.0, header_rect.top() + 1.0),
+                    Vec2::splat(24.0),
+                );
                 let pointer = ui.ctx().pointer_latest_pos();
-                let over_expand = pointer.is_some_and(|p| expand_rect.contains(p));
-                let text_w = (header_rect.width() - 32.0).max(1.0);
+                let over_header_button = pointer.is_some_and(|p| {
+                    expand_rect.contains(p) || close_rect.contains(p)
+                });
+                let text_w = (header_rect.width() - 60.0).max(1.0);
 
                 let title = self.track_title();
                 paint_text_elided(
@@ -577,16 +585,39 @@ impl SidcraftApp {
                         .on_hover_text("Exit mini player")
                         .clicked()
                 };
+                let close = {
+                    let resp = ui.interact(close_rect, ui.id().with("mini-close"), Sense::click());
+                    if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(close_rect, CornerRadius::same(6), t.hover);
+                    }
+                    paint_icon(
+                        ui.painter(),
+                        close_rect.shrink(5.0),
+                        "x",
+                        if resp.hovered() {
+                            t.accent
+                        } else {
+                            t.text_muted
+                        },
+                        1.5,
+                    );
+                    theme::hand(resp).on_hover_text("Close SidCraft").clicked()
+                };
 
-                if header.drag_started() && !over_expand {
+                if header.drag_started() && !over_header_button {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                if header.double_clicked() && !over_expand {
+                if header.double_clicked() && !over_header_button {
                     self.exit_mini_mode(ctx);
                     return;
                 }
-                if header.hovered() && !over_expand {
+                if header.hovered() && !over_header_button {
                     ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                }
+                if close {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
                 if expand {
                     self.exit_mini_mode(ctx);
@@ -746,6 +777,9 @@ impl SidcraftApp {
         if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft) && i.modifiers.shift) {
             self.prev_track();
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::S) && !i.modifiers.any()) {
+            self.stop_playback();
+        }
         if ctx.input(|i| i.key_pressed(egui::Key::O) && i.modifiers.command) {
             self.open_file_dialog();
         }
@@ -767,62 +801,73 @@ impl SidcraftApp {
             .frame(
                 egui::Frame::NONE
                     .fill(t.titlebar)
-                    .inner_margin(Margin::symmetric(10, 0))
-                    .stroke(Stroke::new(1.0_f32, t.divider)),
+                    .inner_margin(Margin {
+                        left: 8,
+                        right: 4,
+                        top: 4,
+                        bottom: 4,
+                    })
+                    .stroke(Stroke::NONE),
             )
             .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
+                let bar_rect = ui.available_rect_before_wrap();
+                ui.allocate_rect(bar_rect, Sense::hover());
+                let width = bar_rect.width();
+                let left_width = (width * 0.42).min(320.0);
+                let right_width = 168.0_f32.min(width * 0.35);
+                let search_width = (width - left_width - right_width - 12.0)
+                    .min(width - left_width * 2.0 - 8.0)
+                    .min(width - right_width * 2.0 - 8.0)
+                    .min(240.0)
+                    .max(0.0);
 
-                    // Home sits just left of the menu: the shell has a single
-                    // top bar, so view switching lives here.
-                    if icon_button(ui, &t, "home", 30.0, self.view == View::Home, "Home").clicked()
-                    {
-                        self.view = View::Home;
-                    }
-                    ui.add_space(4.0);
+                let left_rect = Rect::from_min_max(
+                    bar_rect.min,
+                    pos2(bar_rect.left() + left_width, bar_rect.bottom()),
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(left_rect)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        egui::menu::bar(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            self.menus(ui);
+                        });
+                    },
+                );
 
-                    let menu_resp = ui.menu_button(
-                        RichText::new("☰  Menu")
-                            .font(theme::medium(13.0))
-                            .color(t.text),
-                        |ui| self.menus(ui),
+                if search_width >= 80.0 {
+                    let search_rect = Rect::from_center_size(
+                        pos2(bar_rect.center().x, bar_rect.center().y),
+                        vec2(search_width, bar_rect.height()),
                     );
-                    if menu_resp.response.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    ui.add_space(6.0);
-                    let sep = ui.cursor().left();
-                    ui.painter().vline(
-                        sep,
-                        ui.max_rect().y_range().shrink(12.0),
-                        Stroke::new(1.0_f32, t.divider),
-                    );
-                    ui.add_space(10.0);
-
-                    for view in [
-                        View::Player,
-                        View::Playlist,
-                        View::History,
-                        View::Hvsc,
-                        View::RandomList,
-                        View::MyStil,
-                        View::Export,
-                        View::Connect,
-                        View::Settings,
-                        View::Manual,
-                    ] {
-                        if mode_tab(ui, &t, view.label(), self.view == view).clicked() {
-                            self.view = view;
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(search_rect), |ui| {
+                        let response = search_box(
+                            ui,
+                            &t,
+                            &mut self.global_search,
+                            search_width,
+                            "Search HVSC tunes",
+                        );
+                        if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            self.hvsc_search_query = self.global_search.clone();
+                            self.view = View::Hvsc;
+                            self.start_hvsc_search();
                         }
-                    }
+                    });
+                }
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let right_rect = Rect::from_min_max(
+                    pos2(bar_rect.right() - right_width, bar_rect.top()),
+                    bar_rect.max,
+                );
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(right_rect)
+                        .layout(Layout::right_to_left(Align::Center)),
+                    |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        // The bar also holds the panel toggles, the theme
-                        // switch and About, so let the search field shrink on
-                        // narrow windows instead of pushing them out of view.
-                        let search_width = (ui.available_width() - 200.0).clamp(110.0, 240.0);
                         if icon_button(ui, &t, "mini", 32.0, false, "Mini player (Ctrl+M)")
                             .clicked()
                         {
@@ -852,22 +897,6 @@ impl SidcraftApp {
                         {
                             self.left_open = !self.left_open;
                         }
-                        ui.add_space(4.0);
-                        let search = search_box(
-                            ui,
-                            &t,
-                            &mut self.global_search,
-                            search_width,
-                            "Search HVSC tunes",
-                        );
-                        if search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            self.hvsc_search_query = self.global_search.clone();
-                            self.view = View::Hvsc;
-                            self.start_hvsc_search();
-                        }
-                        ui.add_space(4.0);
-                        // Theme switch and About sit just left of the search
-                        // field, where the removed tab strip used to keep them.
                         let theme_tip = if t.dark() {
                             "Switch to light theme"
                         } else {
@@ -905,145 +934,195 @@ impl SidcraftApp {
                         if icon_button(ui, &t, "info", 30.0, false, "About SidCraft").clicked() {
                             self.show_about = true;
                         }
-                    });
-                });
+                    },
+                );
             });
     }
 
+    fn shortcut_menu_item(
+        ui: &mut egui::Ui,
+        label: &str,
+        shortcut: &str,
+        t: &Tokens,
+    ) -> Response {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(
+            label,
+            0.0,
+            egui::text::TextFormat::simple(theme::regular(12.5), t.text),
+        );
+        job.append(
+            shortcut,
+            16.0,
+            egui::text::TextFormat::simple(theme::regular(10.5), t.text_faint),
+        );
+        ui.add(egui::Button::new(job))
+    }
+
     fn menus(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("File", |ui| {
-            if ui.button("Open SID or playlist…").clicked() {
-                ui.close_menu();
-                self.open_file_dialog();
-            }
-            ui.separator();
-            if ui.button("Quit").clicked() {
-                ui.close_menu();
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-        });
+        let t = Tokens::get(ui.ctx());
+        ui.menu_button(
+            RichText::new("FILE")
+                .font(theme::semibold(13.5))
+                .color(t.text_faint),
+            |ui| {
+                if ui.button("Open SID or playlist…").clicked() {
+                    ui.close_menu();
+                    self.open_file_dialog();
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ui.close_menu();
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            },
+        );
 
-        ui.menu_button("Playback", |ui| {
-            let pause_label = if self.paused { "Play" } else { "Pause" };
-            if ui.button(pause_label).clicked() {
-                ui.close_menu();
-                self.toggle_pause();
-            }
-            if ui.button("Stop").clicked() {
-                ui.close_menu();
-                self.stop_playback();
-            }
-            ui.separator();
-            if ui.button("Previous track").clicked() {
-                ui.close_menu();
-                self.prev_track();
-            }
-            if ui.button("Next track").clicked() {
-                ui.close_menu();
-                self.next_track();
-            }
-            ui.separator();
-            let can_prev = self.current_song > 1;
-            let can_next = self.current_song < self.total_songs;
-            if ui
-                .add_enabled(can_prev, egui::Button::new("Previous subsong"))
-                .clicked()
-            {
-                ui.close_menu();
-                self.change_subsong(self.current_song - 1);
-            }
-            if ui
-                .add_enabled(can_next, egui::Button::new("Next subsong"))
-                .clicked()
-            {
-                ui.close_menu();
-                self.change_subsong(self.current_song + 1);
-            }
-            ui.separator();
-            if ui.button("Cycle SID chip (6581 / 8580)").clicked() {
-                ui.close_menu();
-                self.cycle_chip_model();
-            }
-            let mut ekv = self.ekv_filter;
-            if ui.checkbox(&mut ekv, "EKV transistor filter").changed() {
-                self.set_ekv_filter(ekv);
-            }
-        });
-
-        ui.menu_button("View", |ui| {
-            for view in [
-                View::Home,
-                View::Player,
-                View::Playlist,
-                View::Hvsc,
-                View::RandomList,
-                View::MyStil,
-                View::Export,
-                View::Connect,
-                View::Settings,
-                View::Manual,
-            ] {
+        ui.menu_button(
+            RichText::new("PLAYBACK")
+                .font(theme::semibold(13.5))
+                .color(t.text_faint),
+            |ui| {
+                let pause_label = if self.paused {
+                    "Play / Pause"
+                } else {
+                    "Pause"
+                };
+                if Self::shortcut_menu_item(ui, pause_label, "Space", &t).clicked() {
+                    ui.close_menu();
+                    self.toggle_pause();
+                }
+                if Self::shortcut_menu_item(ui, "Stop", "S", &t).clicked() {
+                    ui.close_menu();
+                    self.stop_playback();
+                }
+                ui.separator();
+                if Self::shortcut_menu_item(ui, "Previous track", "Shift+Left", &t).clicked() {
+                    ui.close_menu();
+                    self.prev_track();
+                }
+                if Self::shortcut_menu_item(ui, "Next track", "Shift+Right", &t).clicked() {
+                    ui.close_menu();
+                    self.next_track();
+                }
+                ui.separator();
+                let can_prev = self.current_song > 1;
+                let can_next = self.current_song < self.total_songs;
                 if ui
-                    .add(egui::Button::new(view.label()).selected(self.view == view))
+                    .add_enabled(can_prev, egui::Button::new("Previous subsong"))
                     .clicked()
                 {
                     ui.close_menu();
-                    self.view = view;
-                    if view != View::Home {}
+                    self.change_subsong(self.current_song - 1);
                 }
-            }
-            ui.separator();
-            let mut left = self.left_open;
-            if ui.checkbox(&mut left, "Tool panel").changed() {
-                self.left_open = left;
-            }
-            let mut right = self.right_open;
-            if ui.checkbox(&mut right, "Inspector").changed() {
-                self.right_open = right;
-            }
-            ui.separator();
-            for pref in [
-                ThemePreference::System,
-                ThemePreference::Light,
-                ThemePreference::Dark,
-            ] {
                 if ui
-                    .add(
-                        egui::Button::new(format!("{} theme", pref.label()))
-                            .selected(self.theme_pref == pref),
-                    )
+                    .add_enabled(can_next, egui::Button::new("Next subsong"))
                     .clicked()
                 {
-                    self.theme_pref = pref;
+                    ui.close_menu();
+                    self.change_subsong(self.current_song + 1);
                 }
-            }
-        });
+                ui.separator();
+                if ui.button("Cycle SID chip (6581 / 8580)").clicked() {
+                    ui.close_menu();
+                    self.cycle_chip_model();
+                }
+                let mut ekv = self.ekv_filter;
+                if ui.checkbox(&mut ekv, "EKV transistor filter").changed() {
+                    self.set_ekv_filter(ekv);
+                }
+            },
+        );
 
-        ui.menu_button("Help", |ui| {
-            let busy = self.update_busy();
-            let has_result = matches!(
-                self.update_phase,
-                UpdatePhase::Available | UpdatePhase::Ready(_)
-            );
-            let label = if has_result {
-                "Show Update…"
-            } else {
-                "Check for Updates…"
-            };
-            if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                ui.close_menu();
-                if has_result {
-                    self.show_update_dialog = true;
-                } else {
-                    self.start_update_check(true);
+        ui.menu_button(
+            RichText::new("VIEW")
+                .font(theme::semibold(13.5))
+                .color(t.text_faint),
+            |ui| {
+                for view in [
+                    View::Home,
+                    View::Player,
+                    View::Playlist,
+                    View::History,
+                    View::Hvsc,
+                    View::RandomList,
+                    View::MyStil,
+                    View::Export,
+                    View::Connect,
+                    View::Settings,
+                    View::Manual,
+                ] {
+                    if ui
+                        .add(egui::Button::new(view.label()).selected(self.view == view))
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.view = view;
+                        if view != View::Home {}
+                    }
                 }
-            }
-            ui.separator();
-            if ui.button("About SidCraft").clicked() {
-                ui.close_menu();
-                self.show_about = true;
-            }
-        });
+                ui.separator();
+                let mut left = self.left_open;
+                if ui.checkbox(&mut left, "Tool panel").changed() {
+                    self.left_open = left;
+                }
+                let mut right = self.right_open;
+                if ui.checkbox(&mut right, "Inspector").changed() {
+                    self.right_open = right;
+                }
+                ui.separator();
+                for pref in [
+                    ThemePreference::System,
+                    ThemePreference::Light,
+                    ThemePreference::Dark,
+                ] {
+                    if ui
+                        .add(
+                            egui::Button::new(format!("{} theme", pref.label()))
+                                .selected(self.theme_pref == pref),
+                        )
+                        .clicked()
+                    {
+                        self.theme_pref = pref;
+                    }
+                }
+            },
+        );
+
+        ui.menu_button(
+            RichText::new("HELP")
+                .font(theme::semibold(13.5))
+                .color(t.text_faint),
+            |ui| {
+                let busy = self.update_busy();
+                let has_result = matches!(
+                    self.update_phase,
+                    UpdatePhase::Available | UpdatePhase::Ready(_)
+                );
+                let label = if has_result {
+                    "Show Update…"
+                } else {
+                    "Check for Updates…"
+                };
+                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+                    ui.close_menu();
+                    if has_result {
+                        self.show_update_dialog = true;
+                    } else {
+                        self.start_update_check(true);
+                    }
+                }
+                if ui.button("Donate").clicked() {
+                    ui.close_menu();
+                    open_url(DONATE_URL);
+                }
+                ui.separator();
+                if ui.button("About SidCraft").clicked() {
+                    ui.close_menu();
+                    self.show_about = true;
+                }
+            },
+        );
     }
 
     // ── left tool panel ─────────────────────────────────────────────────────
@@ -1229,90 +1308,6 @@ impl SidcraftApp {
                         {
                             self.view = View::Manual;
                         }
-
-                        ui.add_space(8.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-
-                        ui.label(
-                            RichText::new("NOW PLAYING")
-                                .font(theme::semibold(10.5))
-                                .color(t.text_faint),
-                        );
-                        ui.add_space(4.0);
-                        let title = self.track_title();
-                        ui.label(
-                            RichText::new(title)
-                                .font(theme::semibold(13.0))
-                                .color(t.text),
-                        );
-                        let subtitle = if self.sid_file.author.is_empty() {
-                            "Unknown author".to_string()
-                        } else {
-                            self.sid_file.author.clone()
-                        };
-                        ui.label(
-                            RichText::new(subtitle)
-                                .font(theme::regular(11.5))
-                                .color(t.text_muted),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(if self.paused {
-                                            "▶  Play"
-                                        } else {
-                                            "⏸  Pause"
-                                        })
-                                        .font(theme::medium(12.0)),
-                                    )
-                                    .fill(t.accent)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                self.toggle_pause();
-                            }
-                            let open = ui.button("Open");
-                            if open.clicked() {
-                                self.open_file_dialog();
-                            }
-                            // Match the height of the neighbouring "Open"
-                            // button so the row stays level.
-                            let height = open.rect.height();
-                            if self.can_download_current_sid()
-                                && icon_button_glyph(
-                                    ui,
-                                    &t,
-                                    "download",
-                                    height,
-                                    (height * 0.8).min(21.0),
-                                    1.6,
-                                    false,
-                                    "Download current SID file…",
-                                )
-                                .clicked()
-                            {
-                                self.download_current_sid();
-                            }
-                            if icon_button_glyph(
-                                ui,
-                                &t,
-                                "plus",
-                                height,
-                                (height * 0.8).min(21.0),
-                                1.6,
-                                false,
-                                "Add current track to playlist",
-                            )
-                            .clicked()
-                            {
-                                self.add_current_to_playlist();
-                            }
-                        });
                     });
             });
     }
@@ -1416,15 +1411,8 @@ impl SidcraftApp {
                     {
                         self.view = View::Settings;
                     }
-                    if icon_button(
-                        ui,
-                        &t,
-                        "book",
-                        34.0,
-                        self.view == View::Manual,
-                        "Manual",
-                    )
-                    .clicked()
+                    if icon_button(ui, &t, "book", 34.0, self.view == View::Manual, "Manual")
+                        .clicked()
                     {
                         self.view = View::Manual;
                     }
@@ -1710,9 +1698,7 @@ impl SidcraftApp {
                                             )
                                             .sense(Sense::click()),
                                         );
-                                        if link
-                                            .on_hover_cursor(CursorIcon::PointingHand)
-                                            .clicked()
+                                        if link.on_hover_cursor(CursorIcon::PointingHand).clicked()
                                         {
                                             self.open_mystil_editor(source, self.current_song);
                                         }
@@ -2496,6 +2482,7 @@ impl SidcraftApp {
                                             )
                                         };
                                         if let Some(f) = volume_bar(ui, &t, frac, volume_width) {
+                                            self.config.volume = f;
                                             self.volume.store(
                                                 f.to_bits(),
                                                 std::sync::atomic::Ordering::Relaxed,
@@ -2503,6 +2490,11 @@ impl SidcraftApp {
                                             // Adjusting the slider always leaves mute.
                                             self.muted
                                                 .store(false, std::sync::atomic::Ordering::SeqCst);
+                                            if !ui.input(|i| {
+                                                i.pointer.button_down(egui::PointerButton::Primary)
+                                            }) {
+                                                self.config.save();
+                                            }
                                         }
                                         if icon_button_glyph(
                                             ui,

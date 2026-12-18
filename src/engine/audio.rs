@@ -7,11 +7,15 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SampleRate, SizedSample, Stream, StreamConfig};
 use std::error::Error;
+use std::sync::{Arc, Mutex};
+
+pub type SharedAudioFill = Arc<Mutex<Box<dyn FnMut(&mut [f32], &mut [f32]) + Send>>>;
 
 /// Configuration probed from the default output device, used to construct
 /// the player at the right sample rate before the audio stream is started.
 pub struct AudioOutput {
     device: cpal::Device,
+    device_id: String,
     config: StreamConfig,
     sample_format: SampleFormat,
     /// Device-native sample rate; pass to `Player::new`.
@@ -21,11 +25,51 @@ pub struct AudioOutput {
 impl AudioOutput {
     /// Probes the system default output device.
     pub fn probe() -> Result<Self, Box<dyn Error>> {
+        Self::probe_with_sample_rate(None)
+    }
+
+    /// Probes the system default output device while preserving the player's sample rate.
+    pub fn probe_at(sample_rate: u32) -> Result<Self, Box<dyn Error>> {
+        Self::probe_with_sample_rate(Some(sample_rate))
+    }
+
+    /// Returns the ID of the current system default output device.
+    pub fn default_device_id() -> Result<String, Box<dyn Error>> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .ok_or("no default audio output device")?;
-        let supported = device.default_output_config()?;
+        Ok(device.id()?.to_string())
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    fn probe_with_sample_rate(sample_rate: Option<u32>) -> Result<Self, Box<dyn Error>> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or("no default audio output device")?;
+        let supported = if let Some(sample_rate) = sample_rate {
+            device
+                .supported_output_configs()?
+                .filter(|config| {
+                    config.min_sample_rate() <= sample_rate
+                        && config.max_sample_rate() >= sample_rate
+                })
+                .max_by_key(|config| {
+                    (
+                        config.sample_format() == SampleFormat::F32,
+                        config.channels() == 2,
+                    )
+                })
+                .ok_or_else(|| format!("default output device does not support {sample_rate} Hz"))?
+                .with_sample_rate(sample_rate)
+        } else {
+            device.default_output_config()?
+        };
+        let device_id = device.id()?.to_string();
         let sample_rate: SampleRate = supported.sample_rate();
         let config = StreamConfig {
             channels: supported.channels(),
@@ -36,6 +80,7 @@ impl AudioOutput {
         };
         Ok(Self {
             device,
+            device_id,
             config,
             sample_format: supported.sample_format(),
             sample_rate,
@@ -57,6 +102,13 @@ impl AudioOutput {
         };
         stream.play()?;
         Ok(stream)
+    }
+
+    pub fn start_shared(self, fill: SharedAudioFill) -> Result<Stream, Box<dyn Error>> {
+        self.start(move |left, right| {
+            let mut fill = fill.lock().unwrap_or_else(|error| error.into_inner());
+            fill(left, right);
+        })
     }
 }
 

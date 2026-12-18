@@ -78,30 +78,29 @@ Only one SidCraft instance runs at a time. If another `.sid` or `.m3u` file is o
 
 ## 3. Main screen overview
 
-The upper area contains these main tabs:
-
-| Tab | Purpose |
+| View | Purpose |
 |---|---|
+| **Home** | Shows the overview and recent tunes |
 | **Player** | Shows the current track, visualisation and main playback controls |
 | **Playlist** | Manages playlists |
 | **History** | Shows previously played tracks, ratings and play counts |
 | **HVSC** | Browses or searches the HVSC collection online |
 | **Random List** | Creates a random playlist from HVSC |
+| **MySTIL** | Manages personal SID tune notes |
 | **Export** | Converts one track or a playlist to an audio file |
 | **Connect** | Displays LAN streaming and remote-control addresses |
 | **Settings** | Configures appearance, audio, emulation, mini player, HVSC and updates |
+| **Manual** | Opens this guide |
 
-The upper bar also provides:
+Use **File**, **Playback**, **View** and **Help** in the upper menu bar to open files, control playback, switch views, and access help. The bar also provides:
 
-- **Home**: returns to the overview screen
-- **Menu**: opens the File, Playback, View and Help menus
 - **Search field**: searches HVSC titles, authors and paths
 - **Theme icon**: switches between light and dark themes
 - **Information icon**: opens the About window
 - **Mini player icon**: switches to the compact player
 - **Left/right panel icons**: show or hide the Tools and Inspector panels
 
-The **Tools** section in the left panel provides quick access to SidCraft views and playback actions. At the bottom of the panel, the current track title and quick **Play/Pause**, **Open** and add-track controls are displayed.
+The **Tools** section in the left panel provides quick access to SidCraft views. Playback controls and current track metadata are available in the **Player** view and **Inspector**.
 
 The right panel contains technical information and relevant settings for the current track. The narrow buttons along the right edge provide fast view switching.
 
@@ -111,11 +110,9 @@ The right panel contains technical information and relevant settings for the cur
 
 ### Opening with the file dialog
 
-1. Choose **Menu > File > Open SID or playlist…**.
+1. Choose **File > Open SID or playlist…**.
 2. Select a `.sid` file or an `.m3u` playlist.
 3. Click **Open**.
-
-The **Open** button in the left panel also opens the file dialog.
 
 ### Opening by drag and drop
 
@@ -157,6 +154,8 @@ The Player view and right-side rail provide these controls:
 - **Subsong**: selects a subsong in the current SID file
 - **Volume**: adjusts the output level
 - **Mute**: mutes one or more of the SID's three voice channels
+
+The master volume is remembered between sessions. Keyboard playback shortcuts (when a text field is not focused) are **Space** for play/pause, **S** for stop, **Shift+Left** for the previous track, and **Shift+Right** for the next track. The **Playback** menu also lists these shortcuts.
 
 Use **Cycle SID chip (6581 / 8580)** in the **Playback** menu to switch the active SID model.
 
@@ -214,7 +213,7 @@ Choose a playlist from the **Library** drop-down list. Selecting a list changes 
 
 ### Add a track
 
-Use the `+` button in the left panel or the available add command to add the currently playing track to a playlist. Tracks from HVSC search results can also be added or downloaded.
+Use the `+` button in the **Player** view to add the currently playing track to a playlist. Tracks from HVSC search results can also be added or downloaded.
 
 ### Reorder tracks
 
@@ -301,7 +300,7 @@ Clear the search results and return to **Browse** mode to navigate the collectio
 From HVSC results:
 
 - Use **Download** to save the track to the chosen location.
-- Use the download icon in the left panel to download the currently playing track.
+- Use the download icon in the **Player** view to download the currently playing track.
 - Use the download icon in the Playlist view to download every SID in the active playlist.
 
 ### Adding a local HVSC mirror
