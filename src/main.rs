@@ -1063,6 +1063,10 @@ pub struct SidcraftApp {
     pub new_playlist_name: String,
     new_playlist_error: Option<String>,
     new_playlist_from_hvsc_results: bool,
+    pub show_add_current_playlist_dialog: bool,
+    pub add_current_playlist_selected: Option<PathBuf>,
+    pub add_current_playlist_name: String,
+    pub add_current_playlist_error: Option<String>,
     pub show_rename_playlist: bool,
     pub rename_playlist_name: String,
     rename_playlist_error: Option<String>,
@@ -1706,6 +1710,10 @@ impl SidcraftApp {
             new_playlist_name: String::new(),
             new_playlist_error: None,
             new_playlist_from_hvsc_results: false,
+            show_add_current_playlist_dialog: false,
+            add_current_playlist_selected: None,
+            add_current_playlist_name: String::new(),
+            add_current_playlist_error: None,
             show_rename_playlist: false,
             rename_playlist_name: String::new(),
             rename_playlist_error: None,
@@ -3532,8 +3540,8 @@ impl SidcraftApp {
         }
     }
 
-    /// Adds the currently playing tune to the active playlist, unless it is
-    /// already part of it. Playback keeps running untouched.
+    /// Adds the current tune to the active playlist, or opens a destination
+    /// picker if that playlist already contains it.
     pub fn add_current_to_playlist(&mut self) {
         if self.sid_file.name.is_empty() {
             self.set_status("No tune loaded");
@@ -3544,13 +3552,114 @@ impl SidcraftApp {
             return;
         };
         if self.playlist.entries.iter().any(|e| e.source == source) {
-            self.set_status("Already in the playlist");
+            self.refresh_playlist_files();
+            self.add_current_playlist_selected = self
+                .playlist_files
+                .iter()
+                .find(|path| **path != self.playlist_path)
+                .cloned();
+            self.add_current_playlist_name.clear();
+            self.add_current_playlist_error = None;
+            self.show_add_current_playlist_dialog = true;
             return;
         }
         if self.playlist.add(&source, Some(self.current_song)) {
             self.save_playlist();
             self.set_status(format!("Added “{}” to the playlist", self.sid_file.name));
         }
+    }
+
+    pub fn add_current_to_playlist_target(&mut self, path: &Path) -> bool {
+        self.add_current_playlist_error = None;
+        let Some(source) = self.current_source.clone() else {
+            return self.report_add_current_playlist_error("No tune source to add".to_string());
+        };
+        let mut target = if path == self.playlist_path {
+            self.playlist.clone()
+        } else {
+            match Playlist::load(path) {
+                Ok(playlist) => playlist,
+                Err(error) => {
+                    return self.report_add_current_playlist_error(format!(
+                        "Could not load playlist: {error}"
+                    ));
+                }
+            }
+        };
+        let name = playlist::playlist_display_name(path);
+        if target.entries.iter().any(|entry| entry.source == source) {
+            self.set_status(format!("Tune already exists in playlist “{name}”"));
+            return true;
+        }
+        if !target.add(&source, Some(self.current_song)) {
+            return self
+                .report_add_current_playlist_error("Could not add tune to playlist".to_string());
+        }
+        if let Err(error) = target.save(path) {
+            return self.report_add_current_playlist_error(format!(
+                "Could not save playlist: {error}"
+            ));
+        }
+        if path == self.playlist_path {
+            self.playlist = target;
+            self.playlist_revision = self.playlist_revision.wrapping_add(1);
+            self.reset_playlist_search();
+        }
+        self.refresh_playlist_files();
+        self.set_status(format!("Added “{}” to playlist “{name}”", self.sid_file.name));
+        true
+    }
+
+    pub fn create_playlist_with_current(&mut self, name: &str) -> bool {
+        self.add_current_playlist_error = None;
+        let name = name.trim();
+        if name.is_empty() {
+            return self.report_add_current_playlist_error(
+                "Enter a name for the playlist.".to_string(),
+            );
+        }
+        if playlist::is_protected_playlist_name(name) {
+            return self.report_add_current_playlist_error(
+                "This playlist name is reserved and cannot be used.".to_string(),
+            );
+        }
+        let Some(source) = self.current_source.clone() else {
+            return self.report_add_current_playlist_error("No tune source to add".to_string());
+        };
+        let path = playlist::new_playlist_path(name);
+        if path.exists() {
+            return self.report_add_current_playlist_error(format!(
+                "A playlist named “{}” already exists",
+                playlist::playlist_display_name(&path)
+            ));
+        }
+        if let Err(error) = fs::create_dir_all(playlist::playlists_dir()) {
+            return self.report_add_current_playlist_error(format!(
+                "Could not create playlist folder: {error}"
+            ));
+        }
+        let mut playlist = Playlist::default();
+        if !playlist.add(&source, Some(self.current_song)) {
+            return self
+                .report_add_current_playlist_error("Could not add tune to playlist".to_string());
+        }
+        if let Err(error) = playlist.save(&path) {
+            return self
+                .report_add_current_playlist_error(format!("Could not create playlist: {error}"));
+        }
+        self.refresh_playlist_files();
+        self.set_status(format!(
+            "Added “{}” to playlist “{}”",
+            self.sid_file.name,
+            playlist::playlist_display_name(&path)
+        ));
+        true
+    }
+
+    fn report_add_current_playlist_error(&mut self, message: String) -> bool {
+        self.add_current_playlist_error = Some(message.clone());
+        self.set_status(message);
+        false
     }
 
     /// Fetches a SID file and writes it to a destination chosen by the user.

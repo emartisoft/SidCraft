@@ -660,6 +660,131 @@ impl SidcraftApp {
         }
     }
 
+    pub(super) fn add_current_playlist_window(&mut self, ctx: &egui::Context) {
+        let t = Tokens::get(ctx);
+        let mut open = self.show_add_current_playlist_dialog;
+        let mut selected_playlist = self.add_current_playlist_selected.clone();
+        let mut add_to_selected = false;
+        let mut create_and_add = false;
+        let mut cancel = false;
+
+        egui::Window::new("Add current tune to playlist")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.panel)
+                    .stroke(Stroke::new(1.0_f32, t.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(20)),
+            )
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(
+                    RichText::new(format!(
+                        "“{}” is already in the current playlist.",
+                        self.sid_file.name
+                    ))
+                    .font(theme::regular(12.0))
+                    .color(t.text_muted),
+                );
+                ui.add_space(10.0);
+                ui.label(
+                    RichText::new("Add it to another existing playlist")
+                        .font(theme::medium(12.0))
+                        .color(t.text),
+                );
+                egui::ComboBox::from_id_salt("add_current_playlist_target")
+                    .selected_text(
+                        selected_playlist
+                            .as_ref()
+                            .map(|path| playlist_display_name(path))
+                            .unwrap_or_else(|| "Select a playlist".to_string()),
+                    )
+                    .width(360.0)
+                    .show_ui(ui, |ui| {
+                        for path in &self.playlist_files {
+                            if ui
+                                .selectable_label(
+                                    selected_playlist.as_ref() == Some(path),
+                                    playlist_display_name(path),
+                                )
+                                .clicked()
+                            {
+                                selected_playlist = Some(path.clone());
+                                self.add_current_playlist_error = None;
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let response = ui.add_enabled_ui(selected_playlist.is_some(), |ui| {
+                        primary_button(ui, &t, "Add to selected")
+                    });
+                    if response.inner.clicked() {
+                        add_to_selected = true;
+                    }
+                });
+
+                ui.separator();
+                ui.label(
+                    RichText::new("Or create a new playlist")
+                        .font(theme::medium(12.0))
+                        .color(t.text),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.add_current_playlist_name)
+                        .hint_text("New playlist name")
+                        .desired_width(f32::INFINITY)
+                        .font(theme::regular(13.0)),
+                );
+                if let Some(error) = &self.add_current_playlist_error {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(error)
+                            .font(theme::regular(11.5))
+                            .color(t.accent_text),
+                    );
+                }
+
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    let can_create = !self.add_current_playlist_name.trim().is_empty();
+                    let response = ui.add_enabled_ui(can_create, |ui| {
+                        primary_button(ui, &t, "Create and add")
+                    });
+                    if response.inner.clicked() {
+                        create_and_add = true;
+                    }
+                    if secondary_button(ui, &t, "Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+
+        self.add_current_playlist_selected = selected_playlist.clone();
+        if add_to_selected
+            && let Some(path) = selected_playlist
+            && self.add_current_to_playlist_target(&path)
+        {
+            self.show_add_current_playlist_dialog = false;
+        }
+        if create_and_add {
+            let name = self.add_current_playlist_name.clone();
+            if self.create_playlist_with_current(&name) {
+                self.show_add_current_playlist_dialog = false;
+                self.add_current_playlist_name.clear();
+                self.add_current_playlist_error = None;
+            }
+        }
+        if cancel || !open {
+            self.show_add_current_playlist_dialog = false;
+            self.add_current_playlist_error = None;
+        }
+    }
+
     pub(super) fn hvsc_mirror_window(&mut self, ctx: &egui::Context) {
         let t = Tokens::get(ctx);
         let mut open = self.show_hvsc_mirror_editor;

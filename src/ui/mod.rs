@@ -395,6 +395,9 @@ impl eframe::App for SidcraftApp {
             if self.show_new_playlist {
                 self.new_playlist_window(ctx);
             }
+            if self.show_add_current_playlist_dialog {
+                self.add_current_playlist_window(ctx);
+            }
             if self.show_sleep_timer_dialog {
                 self.sleep_timer_window(ctx);
             }
@@ -1500,7 +1503,7 @@ impl SidcraftApp {
                         mesh.add_rect_with_uv(
                             image_rect,
                             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE.gamma_multiply(0.05),
+                            Color32::WHITE.gamma_multiply(0.1),
                         );
                         let center = image_rect.center();
                         let rotation = -15.0_f32.to_radians();
