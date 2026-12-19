@@ -5086,6 +5086,12 @@ impl SidcraftApp {
                                 self.config.save();
                             }
                             ui.add_space(8.0);
+                            let mut always_on_top = self.config.mini_always_on_top;
+                            if ui.checkbox(&mut always_on_top, "Always on top").changed() {
+                                self.config.mini_always_on_top = always_on_top;
+                                self.config.save();
+                            }
+                            ui.add_space(8.0);
                             let mut start = self.start_in_mini;
                             if ui.checkbox(&mut start, "Start in mini player").changed() {
                                 self.start_in_mini = start;

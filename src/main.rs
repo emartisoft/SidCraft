@@ -5606,6 +5606,13 @@ impl SidcraftApp {
             maximized: maximized.unwrap_or(false),
         });
         self.mini_mode = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            if self.config.mini_always_on_top {
+                egui::WindowLevel::AlwaysOnTop
+            } else {
+                egui::WindowLevel::Normal
+            },
+        ));
 
         let min_size = egui::vec2(MINI_MIN_SIZE[0], MINI_MIN_SIZE[1]);
         let max_size = egui::vec2(MINI_MAX_SIZE[0], MINI_MAX_SIZE[1]);
@@ -5660,6 +5667,7 @@ impl SidcraftApp {
             return;
         }
         self.mini_mode = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
         let restore = self.mini_restore.take().map(|restore| MiniRestore {
             inner_size: egui::vec2(
                 restore.inner_size.x.clamp(MIN_WINDOW_SIZE[0], FULL_MAX_SIZE[0]),
