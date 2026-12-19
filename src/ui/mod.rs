@@ -48,6 +48,14 @@ use widgets::*;
 const KOKORO_MODEL_URL: &str = "https://huggingface.co/hexgrad/Kokoro-82M";
 /// Upstream Kokoro project, linked from the DJ settings for more details.
 const KOKORO_PROJECT_URL: &str = "https://github.com/hexgrad/kokoro";
+const ARTWORK_REVEAL_COLUMNS: usize = 4;
+const ARTWORK_REVEAL_ROWS: usize = 3;
+const ARTWORK_REVEAL_INTERVAL: Duration = Duration::from_millis(100);
+
+fn artwork_visible_tile_count(elapsed: Duration) -> usize {
+    (elapsed.as_millis() / ARTWORK_REVEAL_INTERVAL.as_millis())
+        .min((ARTWORK_REVEAL_COLUMNS * ARTWORK_REVEAL_ROWS) as u128) as usize
+}
 
 fn copy_adsr_histories(
     player: &Player,
@@ -442,6 +450,11 @@ impl eframe::App for SidcraftApp {
         } else if (!self.paused && self.sid_file.name.is_empty() == false) || self.seeking {
             // ~40 FPS for smooth meters, scopes and elapsed time while playing.
             ctx.request_repaint_after(Duration::from_millis(25));
+        } else if self
+            .release_artwork_reveal_started_at
+            .is_some_and(|started| started.elapsed() < ARTWORK_REVEAL_INTERVAL * 12)
+        {
+            ctx.request_repaint_after(ARTWORK_REVEAL_INTERVAL);
         } else if self.sleep_timer_deadline.is_some() {
             // Refresh the timer text once per second without slowing the
             // real-time playback/visualisation repaint path.
@@ -1349,18 +1362,6 @@ impl SidcraftApp {
                     {
                         self.view = View::Playlist;
                     }
-                    if icon_button(
-                        ui,
-                        &t,
-                        "plus",
-                        34.0,
-                        false,
-                        "Add current track to playlist",
-                    )
-                    .clicked()
-                    {
-                        self.add_current_to_playlist();
-                    }
                     if icon_button(ui, &t, "clock", 34.0, self.view == View::History, "History")
                         .clicked()
                     {
@@ -1491,11 +1492,59 @@ impl SidcraftApp {
                             ),
                             image_size,
                         );
-                        egui::Image::from_texture(texture)
-                            .fit_to_exact_size(image_size)
-                            .rotate(-15.0_f32.to_radians(), Vec2::splat(0.5))
-                            .tint(Color32::WHITE.gamma_multiply(0.05))
-                            .paint_at(ui, image_rect);
+                        let tile_count = self
+                            .release_artwork_reveal_started_at
+                            .map(|started| artwork_visible_tile_count(started.elapsed()))
+                            .unwrap_or(ARTWORK_REVEAL_COLUMNS * ARTWORK_REVEAL_ROWS);
+                        let mut mesh = egui::Mesh::with_texture(texture.id());
+                        mesh.add_rect_with_uv(
+                            image_rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE.gamma_multiply(0.05),
+                        );
+                        let center = image_rect.center();
+                        let rotation = -15.0_f32.to_radians();
+                        let (sin, cos) = rotation.sin_cos();
+                        let tile_bounds_size = vec2(
+                            image_size.x * cos.abs() + image_size.y * sin.abs(),
+                            image_size.x * sin.abs() + image_size.y * cos.abs(),
+                        );
+                        let tile_bounds = Rect::from_min_size(
+                            center - tile_bounds_size * 0.5,
+                            tile_bounds_size,
+                        );
+                        for vertex in &mut mesh.vertices {
+                            let offset = vertex.pos - center;
+                            vertex.pos = pos2(
+                                center.x + offset.x * cos - offset.y * sin,
+                                center.y + offset.x * sin + offset.y * cos,
+                            );
+                        }
+                        for &tile in self.release_artwork_reveal_order.iter().take(tile_count) {
+                            let column = tile % ARTWORK_REVEAL_COLUMNS;
+                            let row = tile / ARTWORK_REVEAL_COLUMNS;
+                            let tile_rect = Rect::from_min_max(
+                                pos2(
+                                    tile_bounds.left()
+                                        + tile_bounds.width() * column as f32
+                                            / ARTWORK_REVEAL_COLUMNS as f32,
+                                    tile_bounds.top()
+                                        + tile_bounds.height() * row as f32
+                                            / ARTWORK_REVEAL_ROWS as f32,
+                                ),
+                                pos2(
+                                    tile_bounds.left()
+                                        + tile_bounds.width() * (column + 1) as f32
+                                            / ARTWORK_REVEAL_COLUMNS as f32,
+                                    tile_bounds.top()
+                                        + tile_bounds.height() * (row + 1) as f32
+                                            / ARTWORK_REVEAL_ROWS as f32,
+                                ),
+                            );
+                            ui.painter()
+                                .with_clip_rect(tile_rect.intersect(panel_rect))
+                                .add(egui::Shape::mesh(mesh.clone()));
+                        }
                     }
                 }
 
@@ -5571,6 +5620,16 @@ fn qr_texture_for_url(
 mod tests {
     use super::*;
     use crate::engine::player::{Player, SamplingMethod};
+
+    #[test]
+    fn artwork_tiles_reveal_every_hundred_milliseconds_for_twelve_steps() {
+        assert_eq!(artwork_visible_tile_count(Duration::ZERO), 0);
+        assert_eq!(artwork_visible_tile_count(Duration::from_millis(99)), 0);
+        assert_eq!(artwork_visible_tile_count(Duration::from_millis(100)), 1);
+        assert_eq!(artwork_visible_tile_count(Duration::from_millis(1_100)), 11);
+        assert_eq!(artwork_visible_tile_count(Duration::from_millis(1_200)), 12);
+        assert_eq!(artwork_visible_tile_count(Duration::from_secs(2)), 12);
+    }
 
     #[test]
     fn adsr_copy_populates_level_and_stage_histories() {

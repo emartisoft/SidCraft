@@ -1123,6 +1123,8 @@ pub struct SidcraftApp {
     release_artwork_resolved: bool,
     release_artwork_retry_at: Instant,
     pub release_artwork_texture: Option<(String, egui::TextureHandle)>,
+    pub release_artwork_reveal_started_at: Option<Instant>,
+    pub release_artwork_reveal_order: Vec<usize>,
 
     // Random List panel
     random_playlist_name: String,
@@ -1750,6 +1752,8 @@ impl SidcraftApp {
             release_artwork_resolved: false,
             release_artwork_retry_at: Instant::now(),
             release_artwork_texture: None,
+            release_artwork_reveal_started_at: None,
+            release_artwork_reveal_order: Vec::new(),
             random_playlist_name: String::new(),
             random_track_count: 25,
             random_collections: HvscCollectionFilter::default(),
@@ -4821,6 +4825,8 @@ impl SidcraftApp {
             self.release_artwork_generation = self.release_artwork_generation.wrapping_add(1);
             self.release_artwork_sid_path = sid_path.clone();
             self.release_artwork_texture = None;
+            self.release_artwork_reveal_started_at = None;
+            self.release_artwork_reveal_order.clear();
             self.release_artwork_resolved = false;
         }
 
@@ -4870,10 +4876,16 @@ impl SidcraftApp {
                             egui::TextureOptions::LINEAR,
                         ),
                     ));
+                    let mut reveal_order: Vec<usize> = (0..12).collect();
+                    reveal_order.shuffle(&mut rand::rng());
+                    self.release_artwork_reveal_order = reveal_order;
+                    self.release_artwork_reveal_started_at = Some(Instant::now());
                     self.release_artwork_resolved = true;
                 }
                 Ok(None) => {
                     self.release_artwork_texture = None;
+                    self.release_artwork_reveal_started_at = None;
+                    self.release_artwork_reveal_order.clear();
                     self.release_artwork_resolved = true;
                 }
                 Err(_) => {
