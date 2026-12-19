@@ -57,6 +57,77 @@ fn artwork_visible_tile_count(elapsed: Duration) -> usize {
         .min((ARTWORK_REVEAL_COLUMNS * ARTWORK_REVEAL_ROWS) as u128) as usize
 }
 
+fn paint_release_artwork(
+    ui: &egui::Ui,
+    texture: Option<&egui::TextureHandle>,
+    reveal_started_at: Option<Instant>,
+    reveal_order: &[usize],
+    panel_rect: Rect,
+) {
+    let Some(texture) = texture else {
+        return;
+    };
+    let texture_size = texture.size_vec2();
+    if texture_size.x <= 0.0 || texture_size.y <= 0.0 {
+        return;
+    }
+
+    let scale = (panel_rect.width() * 1.5) / texture_size.x;
+    let image_size = texture_size * scale;
+    let image_rect = Rect::from_min_size(
+        pos2(
+            panel_rect.center().x - image_size.x * 0.5,
+            panel_rect.top(),
+        ),
+        image_size,
+    );
+    let tile_count = reveal_started_at
+        .map(|started| artwork_visible_tile_count(started.elapsed()))
+        .unwrap_or(ARTWORK_REVEAL_COLUMNS * ARTWORK_REVEAL_ROWS);
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    mesh.add_rect_with_uv(
+        image_rect,
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE.gamma_multiply(0.1),
+    );
+    let center = image_rect.center();
+    let rotation = -15.0_f32.to_radians();
+    let (sin, cos) = rotation.sin_cos();
+    let tile_bounds_size = vec2(
+        image_size.x * cos.abs() + image_size.y * sin.abs(),
+        image_size.x * sin.abs() + image_size.y * cos.abs(),
+    );
+    let tile_bounds = Rect::from_min_size(center - tile_bounds_size * 0.5, tile_bounds_size);
+    for vertex in &mut mesh.vertices {
+        let offset = vertex.pos - center;
+        vertex.pos = pos2(
+            center.x + offset.x * cos - offset.y * sin,
+            center.y + offset.x * sin + offset.y * cos,
+        );
+    }
+    for &tile in reveal_order.iter().take(tile_count) {
+        let column = tile % ARTWORK_REVEAL_COLUMNS;
+        let row = tile / ARTWORK_REVEAL_COLUMNS;
+        let tile_rect = Rect::from_min_max(
+            pos2(
+                tile_bounds.left()
+                    + tile_bounds.width() * column as f32 / ARTWORK_REVEAL_COLUMNS as f32,
+                tile_bounds.top()
+                    + tile_bounds.height() * row as f32 / ARTWORK_REVEAL_ROWS as f32,
+            ),
+            pos2(
+                tile_bounds.left()
+                    + tile_bounds.width() * (column + 1) as f32 / ARTWORK_REVEAL_COLUMNS as f32,
+                tile_bounds.top()
+                    + tile_bounds.height() * (row + 1) as f32 / ARTWORK_REVEAL_ROWS as f32,
+            ),
+        );
+        ui.painter()
+            .with_clip_rect(tile_rect.intersect(panel_rect))
+            .add(egui::Shape::mesh(mesh.clone()));
+    }
+}
+
 fn copy_adsr_histories(
     player: &Player,
     envelope_curves: &mut Vec<Vec<f32>>,
@@ -532,6 +603,15 @@ impl SidcraftApp {
                     .inner_margin(Margin::same(12)),
             )
             .show(ctx, |ui| {
+                paint_release_artwork(
+                    ui,
+                    self.release_artwork_texture
+                        .as_ref()
+                        .map(|(_, texture)| texture),
+                    self.release_artwork_reveal_started_at,
+                    &self.release_artwork_reveal_order,
+                    ui.max_rect(),
+                );
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let content_h = ui.available_height();
@@ -647,40 +727,44 @@ impl SidcraftApp {
                 // small framed area that fits the remaining space.
                 const TRANSPORT_H: f32 = 40.0;
                 const ROW_GAP: f32 = 4.0;
+                let show_visualizer = self.config.mini_show_visualizer;
                 let viz_h = (content_h - 44.0 - TRANSPORT_H - ROW_GAP * 2.0).max(60.0);
-                ui.add_space(ROW_GAP);
-                let (viz_rect, viz) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), viz_h), Sense::click());
-                match self.viz_mode {
-                    VizMode::Scope => self.paint_scope(ui, &t, viz_rect, true),
-                    VizMode::Vu => self.paint_display_vu(ui, &t, viz_rect, true),
-                    VizMode::Spectrum => self.paint_spectrum(ui, &t, viz_rect, true),
-                    VizMode::Spectrogram => self.paint_spectrogram(ui, &t, viz_rect, true),
-                    VizMode::Oscilloscope => self.paint_oscilloscope(ui, &t, viz_rect, true),
-                    VizMode::PianoRoll => self.paint_piano_roll(ui, &t, viz_rect, true),
-                    VizMode::PitchGraph => self.paint_pitch_graph(ui, &t, viz_rect, true),
-                    VizMode::MemoryHeatMap => self.paint_heat_map(ui, &t, viz_rect, true),
-                    VizMode::Filter => self.paint_filter(ui, &t, viz_rect, true),
-                    VizMode::Adsr => self.paint_adsr(ui, &t, viz_rect, true),
-                    VizMode::RasterBars => self.paint_raster_bars(ui, &t, viz_rect, true),
-                    VizMode::Plasma => self.paint_plasma(ui, &t, viz_rect, true),
-                    VizMode::Starfield => self.paint_starfield(ui, &t, viz_rect, true),
-                    VizMode::Checkerboard => self.paint_checkerboard(ui, &t, viz_rect, true),
-                    VizMode::Registers => self.paint_registers(ui, &t, viz_rect, true),
+                if show_visualizer {
+                    ui.add_space(ROW_GAP);
+                    let (viz_rect, viz) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), viz_h), Sense::click());
+                    match self.viz_mode {
+                        VizMode::Scope => self.paint_scope(ui, &t, viz_rect, true),
+                        VizMode::Vu => self.paint_display_vu(ui, &t, viz_rect, true),
+                        VizMode::Spectrum => self.paint_spectrum(ui, &t, viz_rect, true),
+                        VizMode::Spectrogram => self.paint_spectrogram(ui, &t, viz_rect, true),
+                        VizMode::Oscilloscope => self.paint_oscilloscope(ui, &t, viz_rect, true),
+                        VizMode::PianoRoll => self.paint_piano_roll(ui, &t, viz_rect, true),
+                        VizMode::PitchGraph => self.paint_pitch_graph(ui, &t, viz_rect, true),
+                        VizMode::MemoryHeatMap => self.paint_heat_map(ui, &t, viz_rect, true),
+                        VizMode::Filter => self.paint_filter(ui, &t, viz_rect, true),
+                        VizMode::Adsr => self.paint_adsr(ui, &t, viz_rect, true),
+                        VizMode::RasterBars => self.paint_raster_bars(ui, &t, viz_rect, true),
+                        VizMode::Plasma => self.paint_plasma(ui, &t, viz_rect, true),
+                        VizMode::Starfield => self.paint_starfield(ui, &t, viz_rect, true),
+                        VizMode::Checkerboard => self.paint_checkerboard(ui, &t, viz_rect, true),
+                        VizMode::Registers => self.paint_registers(ui, &t, viz_rect, true),
+                    }
+                    // Mini-only shortcut: double-click the visualiser to cycle to
+                    // the next one, without opening the full shell's selector.
+                    if self.mini_mode && viz.double_clicked() {
+                        let next = VizMode::ALL
+                            .iter()
+                            .position(|mode| *mode == self.viz_mode)
+                            .map_or(0, |i| (i + 1) % VizMode::ALL.len());
+                        self.viz_mode = VizMode::ALL[next];
+                    }
+                    let _ = viz.on_hover_text("Double-click for next visualisation");
+                } else {
+                    ui.add_space(viz_h + ROW_GAP * 2.0);
                 }
-                // Mini-only shortcut: double-click the visualiser to cycle to
-                // the next one, without opening the full shell's selector.
-                if self.mini_mode && viz.double_clicked() {
-                    let next = VizMode::ALL
-                        .iter()
-                        .position(|mode| *mode == self.viz_mode)
-                        .map_or(0, |i| (i + 1) % VizMode::ALL.len());
-                    self.viz_mode = VizMode::ALL[next];
-                }
-                let _ = viz.on_hover_text("Double-click for next visualisation");
 
                 // ── transport and seek bar share the same row ──────────────
-                ui.add_space(ROW_GAP);
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), TRANSPORT_H),
                     Layout::left_to_right(Align::Center),
@@ -1482,74 +1566,15 @@ impl SidcraftApp {
             .max_width(430.0)
             .frame(egui::Frame::NONE.fill(t.panel))
             .show(ctx, |ui| {
-                if let Some((_, texture)) = &self.release_artwork_texture {
-                    let panel_rect = ui.max_rect();
-                    let texture_size = texture.size_vec2();
-                    if texture_size.x > 0.0 && texture_size.y > 0.0 {
-                        let scale = (panel_rect.width() * 1.5) / texture_size.x;
-                        let image_size = texture_size * scale;
-                        let image_rect = Rect::from_min_size(
-                            pos2(
-                                panel_rect.center().x - image_size.x * 0.5,
-                                panel_rect.top(),
-                            ),
-                            image_size,
-                        );
-                        let tile_count = self
-                            .release_artwork_reveal_started_at
-                            .map(|started| artwork_visible_tile_count(started.elapsed()))
-                            .unwrap_or(ARTWORK_REVEAL_COLUMNS * ARTWORK_REVEAL_ROWS);
-                        let mut mesh = egui::Mesh::with_texture(texture.id());
-                        mesh.add_rect_with_uv(
-                            image_rect,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE.gamma_multiply(0.1),
-                        );
-                        let center = image_rect.center();
-                        let rotation = -15.0_f32.to_radians();
-                        let (sin, cos) = rotation.sin_cos();
-                        let tile_bounds_size = vec2(
-                            image_size.x * cos.abs() + image_size.y * sin.abs(),
-                            image_size.x * sin.abs() + image_size.y * cos.abs(),
-                        );
-                        let tile_bounds = Rect::from_min_size(
-                            center - tile_bounds_size * 0.5,
-                            tile_bounds_size,
-                        );
-                        for vertex in &mut mesh.vertices {
-                            let offset = vertex.pos - center;
-                            vertex.pos = pos2(
-                                center.x + offset.x * cos - offset.y * sin,
-                                center.y + offset.x * sin + offset.y * cos,
-                            );
-                        }
-                        for &tile in self.release_artwork_reveal_order.iter().take(tile_count) {
-                            let column = tile % ARTWORK_REVEAL_COLUMNS;
-                            let row = tile / ARTWORK_REVEAL_COLUMNS;
-                            let tile_rect = Rect::from_min_max(
-                                pos2(
-                                    tile_bounds.left()
-                                        + tile_bounds.width() * column as f32
-                                            / ARTWORK_REVEAL_COLUMNS as f32,
-                                    tile_bounds.top()
-                                        + tile_bounds.height() * row as f32
-                                            / ARTWORK_REVEAL_ROWS as f32,
-                                ),
-                                pos2(
-                                    tile_bounds.left()
-                                        + tile_bounds.width() * (column + 1) as f32
-                                            / ARTWORK_REVEAL_COLUMNS as f32,
-                                    tile_bounds.top()
-                                        + tile_bounds.height() * (row + 1) as f32
-                                            / ARTWORK_REVEAL_ROWS as f32,
-                                ),
-                            );
-                            ui.painter()
-                                .with_clip_rect(tile_rect.intersect(panel_rect))
-                                .add(egui::Shape::mesh(mesh.clone()));
-                        }
-                    }
-                }
+                paint_release_artwork(
+                    ui,
+                    self.release_artwork_texture
+                        .as_ref()
+                        .map(|(_, texture)| texture),
+                    self.release_artwork_reveal_started_at,
+                    &self.release_artwork_reveal_order,
+                    ui.max_rect(),
+                );
 
                 egui::Frame::NONE
                     .inner_margin(Margin {
@@ -5051,6 +5076,15 @@ impl SidcraftApp {
                                 .font(theme::regular(11.5))
                                 .color(t.text_faint),
                             );
+                            ui.add_space(8.0);
+                            let mut show_visualizer = self.config.mini_show_visualizer;
+                            if ui
+                                .checkbox(&mut show_visualizer, "Show visualiser in mini player")
+                                .changed()
+                            {
+                                self.config.mini_show_visualizer = show_visualizer;
+                                self.config.save();
+                            }
                             ui.add_space(8.0);
                             let mut start = self.start_in_mini;
                             if ui.checkbox(&mut start, "Start in mini player").changed() {

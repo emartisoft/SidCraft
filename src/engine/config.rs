@@ -170,6 +170,9 @@ pub struct Config {
     /// Fresh installs start at 0.9 (90%); existing saved values are kept.
     #[serde(default = "default_mini_opacity")]
     pub mini_opacity: f32,
+    /// Show the selected visualiser in the mini player.
+    #[serde(default = "default_true")]
+    pub mini_show_visualizer: bool,
     /// Open directly in the frameless mini player on launch.
     #[serde(default)]
     pub start_in_mini: bool,
@@ -242,6 +245,7 @@ impl Default for Config {
             mini_width: None,
             mini_height: None,
             mini_opacity: default_mini_opacity(),
+            mini_show_visualizer: true,
             start_in_mini: false,
             prefer_wayland: false,
             dj_enabled: default_dj_enabled(),
@@ -394,12 +398,14 @@ mod tests {
         assert_eq!(config.active_hvsc_mirror().id, 1);
         assert_eq!(config.hvsc_mirrors.len(), 2);
         assert_eq!(config.volume, 1.0);
+        assert!(config.mini_show_visualizer);
     }
 
     #[test]
     fn mirror_settings_round_trip_through_toml() {
         let mut config = Config::default();
         config.volume = 0.42;
+        config.mini_show_visualizer = false;
         config.hvsc_mirrors.push(HvscMirror {
             id: 3,
             name: "Local HVSC".to_string(),
@@ -412,5 +418,6 @@ mod tests {
         assert_eq!(loaded.hvsc_mirrors, config.hvsc_mirrors);
         assert_eq!(loaded.active_hvsc_mirror, 3);
         assert_eq!(loaded.volume, 0.42);
+        assert!(!loaded.mini_show_visualizer);
     }
 }

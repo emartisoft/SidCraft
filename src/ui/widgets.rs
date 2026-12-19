@@ -231,6 +231,13 @@ pub(super) fn search_box(
                     );
                     if resp.clicked() {
                         text.clear();
+                        edit.request_focus();
+                        let mut state =
+                            egui::TextEdit::load_state(ui.ctx(), edit.id).unwrap_or_default();
+                        let cursor = egui::text::CCursorRange::one(egui::text::CCursor::new(0));
+                        state.cursor.set_char_range(Some(cursor));
+                        egui::TextEdit::store_state(ui.ctx(), edit.id, state);
+                        ui.ctx().request_repaint();
                     }
                 }
 
