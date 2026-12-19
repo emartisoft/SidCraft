@@ -819,7 +819,8 @@ fn spawn_worker() -> (Sender<RenderRequest>, Receiver<RenderResult>) {
                 let Some(model) = model.as_ref() else {
                     continue;
                 };
-                let synthesis = SynthesisRequest::new(request.text)
+                let speech_text = separate_embedded_numbers(&request.text);
+                let synthesis = SynthesisRequest::new(speech_text)
                     .with_language(request.language)
                     .with_voice(request.voice)
                     .with_speed(request.speed as f64);
@@ -899,6 +900,38 @@ fn clean_header(value: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+fn separate_embedded_numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut output = String::with_capacity(text.len());
+
+    for (index, &ch) in chars.iter().enumerate() {
+        if index > 0 {
+            let previous = chars[index - 1];
+            let ordinal_suffix = previous.is_numeric()
+                && matches!(
+                    chars.get(index..),
+                    Some(['s' | 'S', 't' | 'T', ..])
+                        | Some(['n' | 'N', 'd' | 'D', ..])
+                        | Some(['r' | 'R', 'd' | 'D', ..])
+                        | Some(['t' | 'T', 'h' | 'H', ..])
+                )
+                && chars
+                    .get(index + 2)
+                    .is_none_or(|next| !next.is_alphabetic());
+            if !ordinal_suffix
+                && (previous.is_alphabetic() && ch.is_numeric()
+                    || previous.is_numeric() && ch.is_alphabetic())
+                && !output.ends_with(' ')
+            {
+                output.push(' ');
+            }
+        }
+        output.push(ch);
+    }
+
+    output
 }
 
 /// Resamples mono PCM with linear interpolation.
@@ -1277,6 +1310,17 @@ mod tests {
     #[test]
     fn header_whitespace_is_collapsed() {
         assert_eq!(clean_header("  Delta \t  tune\n"), "Delta tune");
+    }
+
+    #[test]
+    fn tts_separates_numbers_embedded_in_track_names() {
+        assert_eq!(
+            separate_embedded_numbers("Lektion1 by Fredrik Zetterlund"),
+            "Lektion 1 by Fredrik Zetterlund"
+        );
+        assert_eq!(separate_embedded_numbers("R2D2"), "R 2 D 2");
+        assert_eq!(separate_embedded_numbers("1st"), "1st");
+        assert_eq!(separate_embedded_numbers("1988"), "1988");
     }
 
     #[test]
