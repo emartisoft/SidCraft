@@ -541,7 +541,7 @@ enum CsdbAsyncMsg {
 
 struct ReleaseArtworkMsg {
     generation: u64,
-    sid_path: String,
+    lookup_key: String,
     result: Result<Option<image::RgbaImage>, String>,
 }
 
@@ -1123,7 +1123,7 @@ pub struct SidcraftApp {
     release_artwork_tx: Sender<ReleaseArtworkMsg>,
     release_artwork_rx: Receiver<ReleaseArtworkMsg>,
     release_artwork_generation: u64,
-    release_artwork_sid_path: Option<String>,
+    release_artwork_lookup_key: Option<String>,
     release_artwork_resolved: bool,
     release_artwork_retry_at: Instant,
     pub release_artwork_texture: Option<(String, egui::TextureHandle)>,
@@ -1756,7 +1756,7 @@ impl SidcraftApp {
             release_artwork_tx,
             release_artwork_rx,
             release_artwork_generation: 0,
-            release_artwork_sid_path: None,
+            release_artwork_lookup_key: None,
             release_artwork_resolved: false,
             release_artwork_retry_at: Instant::now(),
             release_artwork_texture: None,
@@ -4929,17 +4929,23 @@ impl SidcraftApp {
 
     pub fn request_release_artwork(&mut self) {
         let sid_path = self.active_sid_hvsc_path();
-        let changed = sid_path != self.release_artwork_sid_path;
+        let sid_md5 = self.sid_file.md5.clone();
+        let lookup_key = if sid_md5.is_empty() {
+            sid_path.as_ref().map(|path| format!("path:{path}"))
+        } else {
+            Some(format!("md5:{}", sid_md5.to_ascii_lowercase()))
+        };
+        let changed = lookup_key != self.release_artwork_lookup_key;
         if changed {
             self.release_artwork_generation = self.release_artwork_generation.wrapping_add(1);
-            self.release_artwork_sid_path = sid_path.clone();
+            self.release_artwork_lookup_key = lookup_key.clone();
             self.release_artwork_texture = None;
             self.release_artwork_reveal_started_at = None;
             self.release_artwork_reveal_order.clear();
             self.release_artwork_resolved = false;
         }
 
-        let Some(sid_path) = sid_path else {
+        let Some(lookup_key) = lookup_key else {
             self.release_artwork_resolved = true;
             return;
         };
@@ -4954,10 +4960,10 @@ impl SidcraftApp {
         let tx = self.release_artwork_tx.clone();
         let repaint_ctx = self.repaint_ctx.clone();
         std::thread::spawn(move || {
-            let result = csdb::fetch_last_release_artwork(&sid_path);
+            let result = csdb::fetch_artwork(sid_path.as_deref(), &sid_md5);
             let _ = tx.send(ReleaseArtworkMsg {
                 generation,
-                sid_path,
+                lookup_key,
                 result,
             });
             repaint_ctx.request_repaint();
@@ -4967,7 +4973,7 @@ impl SidcraftApp {
     pub fn handle_release_artwork(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.release_artwork_rx.try_recv() {
             if message.generation != self.release_artwork_generation
-                || self.release_artwork_sid_path.as_deref() != Some(&message.sid_path)
+                || self.release_artwork_lookup_key.as_deref() != Some(&message.lookup_key)
             {
                 continue;
             }
@@ -4978,7 +4984,7 @@ impl SidcraftApp {
                         image.as_raw(),
                     );
                     self.release_artwork_texture = Some((
-                        message.sid_path,
+                        message.lookup_key,
                         ctx.load_texture(
                             "csdb-release-artwork",
                             color_image,

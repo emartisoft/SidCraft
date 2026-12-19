@@ -62,8 +62,39 @@ pub fn fetch_releases(sid_path: &str) -> Result<Vec<SidRelease>, String> {
     parse_releases(&html)
 }
 
-/// Fetches, caches and decodes the last listed release's PNG/GIF artwork.
-pub fn fetch_last_release_artwork(sid_path: &str) -> Result<Option<image::RgbaImage>, String> {
+/// Looks up artwork by the SID file's stable content hash before using CSDb.
+/// The hash cache lets the same tune use its artwork across local and remote
+/// HVSC sources, including when no HVSC path is currently available offline.
+pub fn fetch_artwork(
+    sid_path: Option<&str>,
+    sid_md5: &str,
+) -> Result<Option<image::RgbaImage>, String> {
+    let md5_cache_path = if sid_md5.is_empty() {
+        None
+    } else {
+        Some(md5_artwork_cache_path(sid_md5)?)
+    };
+    if let Some(path) = md5_cache_path.as_ref()
+        && let Some(image) = read_cached_artwork(path)
+    {
+        return Ok(Some(image));
+    }
+
+    let sid_cache_path = sid_path.map(sid_artwork_cache_path).transpose()?;
+    if let Some(path) = sid_cache_path.as_ref()
+        && let Some(image) = read_cached_artwork(path)
+    {
+        if let Some(md5_path) = md5_cache_path.as_ref() {
+            fs::copy(path, md5_path)
+                .map_err(|error| format!("Could not update CSDb SID artwork cache: {error}"))?;
+        }
+        return Ok(Some(image));
+    }
+
+    let Some(sid_path) = sid_path else {
+        return Ok(None);
+    };
+
     let releases = fetch_releases(sid_path)?;
     let Some(release) = releases.last() else {
         return Ok(None);
@@ -97,6 +128,16 @@ pub fn fetch_last_release_artwork(sid_path: &str) -> Result<Option<image::RgbaIm
         if let Ok(bytes) = fs::read(path)
             && let Ok(image) = decode_artwork(&bytes)
         {
+            if let Some(sid_cache_path) = sid_cache_path.as_ref() {
+                fs::write(sid_cache_path, &bytes).map_err(|error| {
+                    format!("Could not update CSDb SID artwork cache: {error}")
+                })?;
+            }
+            if let Some(md5_cache_path) = md5_cache_path.as_ref() {
+                fs::write(md5_cache_path, &bytes).map_err(|error| {
+                    format!("Could not update CSDb SID artwork cache: {error}")
+                })?;
+            }
             return Ok(Some(image));
         }
     }
@@ -117,7 +158,21 @@ pub fn fetch_last_release_artwork(sid_path: &str) -> Result<Option<image::RgbaIm
     let image = decode_artwork(&bytes)?;
     fs::write(&cache_path, &bytes)
         .map_err(|error| format!("Could not cache CSDb release artwork: {error}"))?;
+    if let Some(sid_cache_path) = sid_cache_path.as_ref() {
+        fs::write(sid_cache_path, &bytes)
+            .map_err(|error| format!("Could not cache CSDb SID artwork: {error}"))?;
+    }
+    if let Some(md5_cache_path) = md5_cache_path.as_ref() {
+        fs::write(md5_cache_path, &bytes)
+            .map_err(|error| format!("Could not cache CSDb SID artwork: {error}"))?;
+    }
     Ok(Some(image))
+}
+
+fn read_cached_artwork(path: &PathBuf) -> Option<image::RgbaImage> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| decode_artwork(&bytes).ok())
 }
 
 fn parse_og_image(html: &str) -> Option<String> {
@@ -149,14 +204,33 @@ fn artwork_extension(image_url: &str) -> Option<&'static str> {
 }
 
 fn artwork_cache_path(image_url: &str, extension: &str) -> Result<PathBuf, String> {
+    let cache_dir = artwork_cache_dir()?;
+    let key = format!("{:x}", Sha256::digest(image_url.as_bytes()));
+    Ok(cache_dir.join(format!("{key}.{extension}")))
+}
+
+fn sid_artwork_cache_path(sid_path: &str) -> Result<PathBuf, String> {
+    artwork_cache_path_for_key("sid", sid_path)
+}
+
+fn md5_artwork_cache_path(sid_md5: &str) -> Result<PathBuf, String> {
+    artwork_cache_path_for_key("md5", &sid_md5.to_ascii_lowercase())
+}
+
+fn artwork_cache_path_for_key(kind: &str, value: &str) -> Result<PathBuf, String> {
+    let cache_dir = artwork_cache_dir()?;
+    let key = format!("{:x}", Sha256::digest(value.as_bytes()));
+    Ok(cache_dir.join(format!("{kind}-{key}.img")))
+}
+
+fn artwork_cache_dir() -> Result<PathBuf, String> {
     let cache_dir = dirs::cache_dir()
         .ok_or_else(|| "Could not locate the system cache directory".to_string())?
         .join("sidcraft")
         .join("csdb-artwork");
     fs::create_dir_all(&cache_dir)
         .map_err(|error| format!("Could not create artwork cache: {error}"))?;
-    let key = format!("{:x}", Sha256::digest(image_url.as_bytes()));
-    Ok(cache_dir.join(format!("{key}.{extension}")))
+    Ok(cache_dir)
 }
 
 fn decode_artwork(bytes: &[u8]) -> Result<image::RgbaImage, String> {
@@ -377,5 +451,22 @@ mod tests {
             artwork_extension("https://csdb.dk/gfx/releases/11000/11066.jpg"),
             None
         );
+    }
+
+    #[test]
+    fn md5_cache_is_used_without_an_hvsc_path_or_network() {
+        let sid_md5 = format!("offline-cache-test-{}", std::process::id());
+        let cache_path = md5_artwork_cache_path(&sid_md5).unwrap();
+        let image = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        fs::write(&cache_path, bytes.into_inner()).unwrap();
+
+        let cached = fetch_artwork(None, &sid_md5).unwrap().unwrap();
+        let _ = fs::remove_file(cache_path);
+
+        assert_eq!(cached.dimensions(), (1, 1));
     }
 }
