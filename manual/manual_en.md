@@ -102,7 +102,7 @@ Use **File**, **Playback**, **View** and **Help** in the upper menu bar to open 
 
 The **Tools** section in the left panel provides quick access to SidCraft views. Playback controls and current track metadata are available in the **Player** view and **Inspector**.
 
-The right panel contains technical information and relevant settings for the current track. The narrow buttons along the right edge provide fast view switching.
+The right panel contains technical information and relevant settings for the current track. When online artwork is available for the last CSDb release using the active HVSC SID, it is cached and shown at the top of the **Now Playing** panel, preserving its aspect ratio, at 5% opacity and rotated 15 degrees counterclockwise. The narrow buttons along the right edge provide fast view switching.
 
 ---
 

@@ -8,13 +8,19 @@
 //! `scraper` without starting a second browser inside SidCraft.
 
 use scraper::{ElementRef, Html, Selector, node::Node};
-use std::io::Read;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Cursor, Read};
+use std::path::PathBuf;
 
 /// Base address used for every CSDb link shown in the dialog.
 pub const CSDB_BASE: &str = "https://csdb.dk";
 
 /// Search endpoint that resolves an HVSC path to its CSDb SID entry.
 const SEARCH_URL: &str = "https://csdb.dk/search/?seinsel=sids&search=";
+const RELEASE_HTML_LIMIT: u64 = 2048;
+const MAX_ARTWORK_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_ARTWORK_DIMENSION: u32 = 4096;
 
 /// One row of CSDb's "Releases which use this SID" table.
 ///
@@ -54,6 +60,119 @@ pub fn fetch_releases(sid_path: &str) -> Result<Vec<SidRelease>, String> {
         .read_to_string(&mut html)
         .map_err(|e| format!("Could not read CSDb response: {e}"))?;
     parse_releases(&html)
+}
+
+/// Fetches, caches and decodes the last listed release's PNG/GIF artwork.
+pub fn fetch_last_release_artwork(sid_path: &str) -> Result<Option<image::RgbaImage>, String> {
+    let releases = fetch_releases(sid_path)?;
+    let Some(release) = releases.last() else {
+        return Ok(None);
+    };
+
+    let release_url = url_for(&release.release_path);
+    let response = ureq::get(&release_url)
+        .call()
+        .map_err(|error| format!("CSDb release page request failed: {error}"))?;
+    let mut html = Vec::with_capacity(RELEASE_HTML_LIMIT as usize);
+    response
+        .into_body()
+        .into_reader()
+        .take(RELEASE_HTML_LIMIT)
+        .read_to_end(&mut html)
+        .map_err(|error| format!("Could not read CSDb release page: {error}"))?;
+    let html = String::from_utf8_lossy(&html);
+    let Some(image_url) = parse_og_image(&html) else {
+        return Ok(None);
+    };
+    let Some(extension) = artwork_extension(&image_url) else {
+        return Ok(None);
+    };
+
+    let cache_path = artwork_cache_path(&image_url, extension)?;
+    let mut cache_paths = vec![cache_path.clone()];
+    if extension != "png" {
+        cache_paths.push(artwork_cache_path(&image_url, "png")?);
+    }
+    for path in cache_paths {
+        if let Ok(bytes) = fs::read(path)
+            && let Ok(image) = decode_artwork(&bytes)
+        {
+            return Ok(Some(image));
+        }
+    }
+
+    let response = ureq::get(&image_url)
+        .call()
+        .map_err(|error| format!("CSDb release artwork request failed: {error}"))?;
+    let mut bytes = Vec::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(MAX_ARTWORK_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read CSDb release artwork: {error}"))?;
+    if bytes.len() as u64 > MAX_ARTWORK_BYTES {
+        return Err("CSDb release artwork exceeds the 10 MiB limit".to_string());
+    }
+    let image = decode_artwork(&bytes)?;
+    fs::write(&cache_path, &bytes)
+        .map_err(|error| format!("Could not cache CSDb release artwork: {error}"))?;
+    Ok(Some(image))
+}
+
+fn parse_og_image(html: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let selector = Selector::parse(r#"meta[property="og:image"]"#).ok()?;
+    let image_url = doc
+        .select(&selector)
+        .find_map(|tag| tag.value().attr("content"))?
+        .trim();
+    let is_csdb_url = [
+        "https://csdb.dk/",
+        "https://www.csdb.dk/",
+        "http://csdb.dk/",
+        "http://www.csdb.dk/",
+    ]
+    .iter()
+    .any(|prefix| image_url.starts_with(prefix));
+    is_csdb_url.then(|| image_url.to_string())
+}
+
+fn artwork_extension(image_url: &str) -> Option<&'static str> {
+    let path = image_url.split(['?', '#']).next()?;
+    let file_name = path.rsplit('/').next()?;
+    match file_name.rsplit_once('.')?.1.to_ascii_lowercase().as_str() {
+        "png" => Some("png"),
+        "gif" => Some("gif"),
+        _ => None,
+    }
+}
+
+fn artwork_cache_path(image_url: &str, extension: &str) -> Result<PathBuf, String> {
+    let cache_dir = dirs::cache_dir()
+        .ok_or_else(|| "Could not locate the system cache directory".to_string())?
+        .join("sidcraft")
+        .join("csdb-artwork");
+    fs::create_dir_all(&cache_dir)
+        .map_err(|error| format!("Could not create artwork cache: {error}"))?;
+    let key = format!("{:x}", Sha256::digest(image_url.as_bytes()));
+    Ok(cache_dir.join(format!("{key}.{extension}")))
+}
+
+fn decode_artwork(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    let reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("Could not identify CSDb release artwork: {error}"))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|error| format!("Could not read CSDb artwork dimensions: {error}"))?;
+    if width == 0 || height == 0 || width > MAX_ARTWORK_DIMENSION || height > MAX_ARTWORK_DIMENSION
+    {
+        return Err("CSDb release artwork has unsupported dimensions".to_string());
+    }
+    image::load_from_memory(bytes)
+        .map(|image| image.to_rgba8())
+        .map_err(|error| format!("Could not decode CSDb release artwork: {error}"))
 }
 
 /// Keeps path separators readable in the query while escaping other characters.
@@ -219,6 +338,44 @@ mod tests {
         assert_eq!(
             url_for("/scener/?id=1206"),
             "https://csdb.dk/scener/?id=1206"
+        );
+    }
+
+    #[test]
+    fn parses_supported_csdb_open_graph_images() {
+        assert_eq!(
+            parse_og_image(
+                r#"<meta property="og:image" content="https://csdb.dk/gfx/releases/11000/11066.png" />"#
+            ),
+            Some("https://csdb.dk/gfx/releases/11000/11066.png".to_string())
+        );
+        assert_eq!(
+            parse_og_image(
+                r#"<meta property="og:image" content="https://csdb.dk/gfx/releases/11000/11066.gif" />"#
+            ),
+            Some("https://csdb.dk/gfx/releases/11000/11066.gif".to_string())
+        );
+        assert_eq!(
+            parse_og_image(
+                r#"<meta property="og:image" content="https://example.com/image.png" />"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn artwork_cache_only_accepts_png_and_gif_urls() {
+        assert_eq!(
+            artwork_extension("https://csdb.dk/gfx/releases/11000/11066.png?size=large"),
+            Some("png")
+        );
+        assert_eq!(
+            artwork_extension("https://csdb.dk/gfx/releases/11000/11066.gif"),
+            Some("gif")
+        );
+        assert_eq!(
+            artwork_extension("https://csdb.dk/gfx/releases/11000/11066.jpg"),
+            None
         );
     }
 }

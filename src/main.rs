@@ -539,6 +539,12 @@ enum CsdbAsyncMsg {
     },
 }
 
+struct ReleaseArtworkMsg {
+    generation: u64,
+    sid_path: String,
+    result: Result<Option<image::RgbaImage>, String>,
+}
+
 impl CsdbAsyncMsg {
     fn generation(&self) -> u64 {
         match self {
@@ -1110,6 +1116,13 @@ pub struct SidcraftApp {
     csdb_async_tx: Sender<CsdbAsyncMsg>,
     csdb_async_rx: Receiver<CsdbAsyncMsg>,
     csdb_generation: Arc<AtomicU64>,
+    release_artwork_tx: Sender<ReleaseArtworkMsg>,
+    release_artwork_rx: Receiver<ReleaseArtworkMsg>,
+    release_artwork_generation: u64,
+    release_artwork_sid_path: Option<String>,
+    release_artwork_resolved: bool,
+    release_artwork_retry_at: Instant,
+    pub release_artwork_texture: Option<(String, egui::TextureHandle)>,
 
     // Random List panel
     random_playlist_name: String,
@@ -1580,6 +1593,7 @@ impl SidcraftApp {
 
         let (hvsc_async_tx, hvsc_async_rx) = channel();
         let (csdb_async_tx, csdb_async_rx) = channel();
+        let (release_artwork_tx, release_artwork_rx) = channel();
         let (seek_tx, seek_rx) = channel();
         let (sid_load_tx, sid_load_rx) = channel();
         let (update_async_tx, update_async_rx) = channel();
@@ -1729,6 +1743,13 @@ impl SidcraftApp {
             csdb_async_tx,
             csdb_async_rx,
             csdb_generation,
+            release_artwork_tx,
+            release_artwork_rx,
+            release_artwork_generation: 0,
+            release_artwork_sid_path: None,
+            release_artwork_resolved: false,
+            release_artwork_retry_at: Instant::now(),
+            release_artwork_texture: None,
             random_playlist_name: String::new(),
             random_track_count: 25,
             random_collections: HvscCollectionFilter::default(),
@@ -2400,6 +2421,7 @@ impl SidcraftApp {
             &self.sid_file.author,
             self.song_timeout,
         );
+        self.request_release_artwork();
         self.export_settings.subsong = subsong;
         self.export_settings.duration_secs = self.song_timeout.as_secs_f32();
         self.export_settings.ekv_filter = self.ekv_filter;
@@ -4790,6 +4812,79 @@ impl SidcraftApp {
             };
             let _ = tx.send(message);
         });
+    }
+
+    pub fn request_release_artwork(&mut self) {
+        let sid_path = self.active_sid_hvsc_path();
+        let changed = sid_path != self.release_artwork_sid_path;
+        if changed {
+            self.release_artwork_generation = self.release_artwork_generation.wrapping_add(1);
+            self.release_artwork_sid_path = sid_path.clone();
+            self.release_artwork_texture = None;
+            self.release_artwork_resolved = false;
+        }
+
+        let Some(sid_path) = sid_path else {
+            self.release_artwork_resolved = true;
+            return;
+        };
+        if self.release_artwork_resolved
+            || (!changed && Instant::now() < self.release_artwork_retry_at)
+        {
+            return;
+        }
+
+        self.release_artwork_retry_at = Instant::now() + Duration::from_secs(60);
+        let generation = self.release_artwork_generation;
+        let tx = self.release_artwork_tx.clone();
+        let repaint_ctx = self.repaint_ctx.clone();
+        std::thread::spawn(move || {
+            let result = csdb::fetch_last_release_artwork(&sid_path);
+            let _ = tx.send(ReleaseArtworkMsg {
+                generation,
+                sid_path,
+                result,
+            });
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    pub fn handle_release_artwork(&mut self, ctx: &egui::Context) {
+        while let Ok(message) = self.release_artwork_rx.try_recv() {
+            if message.generation != self.release_artwork_generation
+                || self.release_artwork_sid_path.as_deref() != Some(&message.sid_path)
+            {
+                continue;
+            }
+            match message.result {
+                Ok(Some(image)) => {
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width() as usize, image.height() as usize],
+                        image.as_raw(),
+                    );
+                    self.release_artwork_texture = Some((
+                        message.sid_path,
+                        ctx.load_texture(
+                            "csdb-release-artwork",
+                            color_image,
+                            egui::TextureOptions::LINEAR,
+                        ),
+                    ));
+                    self.release_artwork_resolved = true;
+                }
+                Ok(None) => {
+                    self.release_artwork_texture = None;
+                    self.release_artwork_resolved = true;
+                }
+                Err(_) => {
+                    self.release_artwork_resolved = false;
+                }
+            }
+        }
+
+        if !self.release_artwork_resolved && Instant::now() >= self.release_artwork_retry_at {
+            self.request_release_artwork();
+        }
     }
 
     fn handle_csdb_async(&mut self) {

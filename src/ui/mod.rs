@@ -144,6 +144,7 @@ impl eframe::App for SidcraftApp {
         self.handle_sid_loads();
         self.handle_async_hvsc();
         self.handle_csdb_async();
+        self.handle_release_artwork(ctx);
         self.handle_playlist_download_progress();
         self.handle_export_progress();
         self.handle_dj_download_progress();
@@ -1326,7 +1327,7 @@ impl SidcraftApp {
             )
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     if icon_button(ui, &t, "home", 34.0, self.view == View::Home, "Home").clicked()
                     {
                         self.view = View::Home;
@@ -1347,6 +1348,18 @@ impl SidcraftApp {
                     .clicked()
                     {
                         self.view = View::Playlist;
+                    }
+                    if icon_button(
+                        ui,
+                        &t,
+                        "plus",
+                        34.0,
+                        false,
+                        "Add current track to playlist",
+                    )
+                    .clicked()
+                    {
+                        self.add_current_to_playlist();
                     }
                     if icon_button(ui, &t, "clock", 34.0, self.view == View::History, "History")
                         .clicked()
@@ -1419,7 +1432,7 @@ impl SidcraftApp {
                 });
 
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     if icon_button(ui, &t, "next", 32.0, false, "Next track").clicked() {
                         self.next_track();
                     }
@@ -1438,6 +1451,18 @@ impl SidcraftApp {
                     if icon_button(ui, &t, "prev", 32.0, false, "Previous track").clicked() {
                         self.prev_track();
                     }
+                    if icon_button(
+                        ui,
+                        &t,
+                        "plus",
+                        32.0,
+                        false,
+                        "Add current track to playlist",
+                    )
+                    .clicked()
+                    {
+                        self.add_current_to_playlist();
+                    }
                 });
             });
     }
@@ -1453,6 +1478,27 @@ impl SidcraftApp {
             .max_width(430.0)
             .frame(egui::Frame::NONE.fill(t.panel))
             .show(ctx, |ui| {
+                if let Some((_, texture)) = &self.release_artwork_texture {
+                    let panel_rect = ui.max_rect();
+                    let texture_size = texture.size_vec2();
+                    if texture_size.x > 0.0 && texture_size.y > 0.0 {
+                        let scale = (panel_rect.width() * 1.5) / texture_size.x;
+                        let image_size = texture_size * scale;
+                        let image_rect = Rect::from_min_size(
+                            pos2(
+                                panel_rect.center().x - image_size.x * 0.5,
+                                panel_rect.top(),
+                            ),
+                            image_size,
+                        );
+                        egui::Image::from_texture(texture)
+                            .fit_to_exact_size(image_size)
+                            .rotate(-15.0_f32.to_radians(), Vec2::splat(0.5))
+                            .tint(Color32::WHITE.gamma_multiply(0.05))
+                            .paint_at(ui, image_rect);
+                    }
+                }
+
                 egui::Frame::NONE
                     .inner_margin(Margin {
                         left: 14,
