@@ -11,3 +11,4 @@ Keywords=SID;C64;Commodore 64;HVSC;chiptune;music;
 MimeType=audio/prs.sid;audio/x-sid;audio/x-psid;
 StartupNotify=true
 StartupWMClass=sidcraft
+X-SidCraft-Managed=true

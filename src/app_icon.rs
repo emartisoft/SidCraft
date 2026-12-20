@@ -15,8 +15,8 @@
 
 use eframe::egui::{ColorImage, IconData, TextureHandle, TextureOptions};
 
-/// The raw PNG bytes of the application icon (256x256 RGBA).
-const ICON_PNG: &[u8] = include_bytes!("../icon/sidcraft.png");
+/// The raw PNG bytes of the application icon (1000x1000 RGBA).
+pub const ICON_PNG: &[u8] = include_bytes!("../icon/sidcraft.png");
 
 /// Decodes the embedded PNG into icon data for the native window.
 ///

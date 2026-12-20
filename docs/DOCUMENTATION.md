@@ -27,9 +27,12 @@ terminal:
 ### Linux
 
 The desktop entry declares the `audio/prs.sid`, `audio/x-sid` and
-`audio/x-psid` MIME types, so file managers list SidCraft under **Open With**
-after `bun run install-desktop` from the `package/` directory (or when using
-the AppImage). From a terminal:
+`audio/x-psid` MIME types, so file managers list SidCraft under **Open With**.
+When running from the AppImage, SidCraft installs or updates its user-level
+desktop entry and hicolor icons automatically on launch (so the dock shows the
+SidCraft icon and the app can be pinned, even if the AppImage was moved). For
+the plain Cargo binary, run `bun run install-desktop` from the `package/`
+directory. From a terminal:
 
 ```bash
 ./target/release/sidcraft ~/Music/HVSC/MUSICIANS/.../Tune.sid
@@ -326,7 +329,7 @@ Or use the unified packaging project directly:
 ```bash
 cd package
 bun run build              # cargo build + icons + AppDir + appimagetool
-bun run install-desktop    # optional desktop integration
+bun run install-desktop    # desktop integration (AppImage does this on launch)
 bun run uninstall-desktop
 ```
 

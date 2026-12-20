@@ -8,6 +8,8 @@ mod audio;
 mod config;
 mod control;
 mod csdb;
+#[cfg(target_os = "linux")]
+mod desktop_integration;
 mod engine;
 mod favourites;
 mod media;
@@ -6529,6 +6531,11 @@ fn main() -> eframe::Result<()> {
         nudge_console_prompt();
         std::process::exit(code);
     }
+
+    // Keep the user-level desktop entry and icons pointing at this AppImage
+    // before the window is mapped, so the dock can match it and pin it.
+    #[cfg(target_os = "linux")]
+    desktop_integration::integrate_appimage();
 
     // Must run before the window is created so the task bar button picks up
     // the right identity and icon.

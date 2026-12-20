@@ -82,9 +82,33 @@ async function resolveExecutable(explicit?: string): Promise<string> {
   return path;
 }
 
+/** Quotes the executable path for the Desktop Entry `Exec=` key. */
+function quoteExecArgument(argument: string): string {
+  const escaped = argument
+    .replace(/%/g, "%%")
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/`/g, "\\`")
+    .replace(/\$/g, "\\$");
+  return `"${escaped}"`;
+}
+
+/** Escapes a plain Desktop Entry string value such as `TryExec=`. */
+function escapeStringValue(value: string): string {
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t");
+}
+
 /**
  * Installs the desktop entry and hicolor icons into the user's XDG data
  * directories. No root is required and no shell script is involved.
+ *
+ * AppImages also do this automatically on launch (see
+ * `src/desktop_integration.rs`); this command is for the plain Cargo binary or
+ * to refresh the integration explicitly.
  */
 export async function install(explicit?: string): Promise<void> {
   const execPath = await resolveExecutable(explicit);
@@ -104,12 +128,13 @@ export async function install(explicit?: string): Promise<void> {
     join(ASSETS_DIR, "sidcraft.desktop"),
   ).text();
 
+  const tryExec = escapeStringValue(execPath);
   // Use replacement functions so `$` in the path is not interpreted.
   let desktop = template
-    .replace(/^Exec=.*$/m, () => `Exec="${execPath}" %F`)
-    .replace(/^TryExec=.*$/m, () => `TryExec=${execPath}`);
+    .replace(/^Exec=.*$/m, () => `Exec=${quoteExecArgument(execPath)} %F`)
+    .replace(/^TryExec=.*$/m, () => `TryExec=${tryExec}`);
   if (!/^TryExec=/m.test(desktop)) {
-    desktop += `TryExec=${execPath}\n`;
+    desktop += `TryExec=${tryExec}\n`;
   }
 
   await mkdir(APPLICATIONS_DIR, { recursive: true });

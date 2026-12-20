@@ -66,10 +66,15 @@ No external bash scripts or image tools are used. The AppDir is assembled in
 `target/appimage/SidCraft.AppDir/`, with `AppRun` as a direct symlink to the
 binary.
 
-`install` writes `~/.local/share/applications/sidcraft.desktop` and the hicolor
-icons, refreshes the desktop caches, and unpins SidCraft from GNOME favorites so
-it appears in the Show Apps grid. `uninstall` reverses this. `XDG_DATA_HOME`
-and `XDG_CACHE_HOME` are respected.
+When an AppImage starts, SidCraft automatically writes/refreshes
+`~/.local/share/applications/sidcraft.desktop` pointing at that AppImage and
+copies the bundled hicolor icons into `~/.local/share/icons/hicolor`, so the
+dock/launcher shows the right icon and the app can be pinned. If the AppImage
+is moved, the next launch updates the paths automatically. The explicit
+`install` command does the same for the plain Cargo binary, refreshes the
+desktop caches, and unpins SidCraft from GNOME favorites so it appears in the
+Show Apps grid. `uninstall` reverses this. `XDG_DATA_HOME` and
+`XDG_CACHE_HOME` are respected.
 
 ### macOS
 
