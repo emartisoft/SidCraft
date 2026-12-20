@@ -184,6 +184,19 @@ pub(super) fn paint_icon(painter: &egui::Painter, rect: Rect, name: &str, color:
                 line(pos2(r.left() + s * 0.22, y), pos2(r.right() - s * 0.02, y));
             }
         }
+        "chart" => {
+            let base = r.bottom() - s * 0.1;
+            line(pos2(r.left() + s * 0.08, base), pos2(r.right(), base));
+            for (index, height) in [0.28, 0.48, 0.68].iter().enumerate() {
+                let left = r.left() + s * (0.16 + index as f32 * 0.27);
+                let top = base - s * height;
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(left, top), pos2(left + s * 0.16, base)),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
+        }
         "globe" => {
             painter.circle_stroke(c, s * 0.42, stroke);
             line(pos2(r.left() + s * 0.1, c.y), pos2(r.right() - s * 0.1, c.y));

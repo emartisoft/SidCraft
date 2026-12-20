@@ -38,6 +38,7 @@ use crate::{
 mod dialogs;
 mod history;
 mod icons;
+pub mod stats;
 mod visualizers;
 mod widgets;
 
@@ -1150,6 +1151,7 @@ impl SidcraftApp {
                     View::MyStil,
                     View::Export,
                     View::Connect,
+                    View::Stats,
                     View::Settings,
                     View::Manual,
                 ] {
@@ -1388,6 +1390,18 @@ impl SidcraftApp {
                         if tool_row(
                             ui,
                             &t,
+                            "chart",
+                            "Statistics",
+                            "Personal SID listening rankings",
+                            self.view == View::Stats,
+                        )
+                        .clicked()
+                        {
+                            self.view = View::Stats;
+                        }
+                        if tool_row(
+                            ui,
+                            &t,
                             "gear",
                             "Settings",
                             "Appearance, audio and emulation",
@@ -1499,6 +1513,18 @@ impl SidcraftApp {
                         .clicked()
                     {
                         self.view = View::Connect;
+                    }
+                    if icon_button(
+                        ui,
+                        &t,
+                        "chart",
+                        34.0,
+                        self.view == View::Stats,
+                        "Statistics",
+                    )
+                    .clicked()
+                    {
+                        self.view = View::Stats;
                     }
                     if icon_button(
                         ui,
@@ -1912,10 +1938,24 @@ impl SidcraftApp {
                 View::RandomList => self.random_list_view(ui),
                 View::Export => self.export_view(ui),
                 View::Connect => self.connect_view(ui),
+                View::Stats => self.stats_view(ui),
                 View::Settings => self.settings_view(ui),
                 View::MyStil => self.my_stil_view(ui),
                 View::Manual => crate::manual::manual_view(ui),
             });
+    }
+
+    fn stats_view(&mut self, ui: &mut egui::Ui) {
+        if self.cached_stats.is_none() {
+            self.cached_stats = Some(crate::engine::stats::compute(&self.library));
+        }
+        if let Some(stats) = self.cached_stats.as_ref() {
+            if let Some(action) = self.stats_panel.ui(ui, stats) {
+                match action {
+                    stats::StatsAction::PlayTune(source) => self.play_stats_tune(source),
+                }
+            }
+        }
     }
 
     fn home_view(&mut self, ui: &mut egui::Ui) {

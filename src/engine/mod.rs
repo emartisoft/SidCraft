@@ -12,4 +12,5 @@ pub mod playlist;
 pub mod sid_file;
 pub mod sid_meta;
 pub mod sidid;
+pub mod stats;
 pub mod vic;

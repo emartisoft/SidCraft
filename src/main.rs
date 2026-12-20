@@ -106,6 +106,7 @@ pub enum View {
     RandomList,
     Export,
     Connect,
+    Stats,
     Settings,
     MyStil,
     Manual,
@@ -166,6 +167,7 @@ impl View {
             Self::RandomList => "Random List",
             Self::Export => "Export",
             Self::Connect => "Connect",
+            Self::Stats => "Statistics",
             Self::Settings => "Settings",
             Self::MyStil => "MySTIL",
             Self::Manual => "Manual",
@@ -182,6 +184,7 @@ impl View {
             Self::RandomList => "shuffle",
             Self::Export => "save",
             Self::Connect => "wifi",
+            Self::Stats => "chart",
             Self::Settings => "gear",
             Self::MyStil => "pencil",
             Self::Manual => "book",
@@ -198,6 +201,7 @@ impl View {
             Self::RandomList => "Build a random playlist from HVSC collections",
             Self::Export => "Render a tune, SID file or playlist to WAV, FLAC or MP3",
             Self::Connect => "LAN audio stream and remote control URLs",
+            Self::Stats => "Personal SID listening rankings",
             Self::Settings => "Appearance, audio and emulation",
             Self::MyStil => "Personal notes for SID tunes",
             Self::Manual => "Read the SidCraft end-user manual",
@@ -1209,6 +1213,8 @@ pub struct SidcraftApp {
 
     // Ratings, play history and metadata
     library: Library,
+    cached_stats: Option<engine::stats::Stats>,
+    stats_panel: ui::stats::StatsPanel,
     /// Parsed SIDId signatures, loaded the first time a tune is inspected.
     sidid: Option<SidIdDb>,
     /// Playroutine identified for the currently loaded SID.
@@ -1811,6 +1817,8 @@ impl SidcraftApp {
             global_search: String::new(),
             config,
             library,
+            cached_stats: None,
+            stats_panel: ui::stats::StatsPanel::default(),
             sidid: None,
             active_player_name: None,
             sid_meta_index: None,
@@ -2426,6 +2434,7 @@ impl SidcraftApp {
             let artist = self.sid_file.author.clone();
             self.library
                 .record_play(&self.sid_file.md5, &path, subsong, &title, &artist);
+            self.cached_stats = None;
             self.library.save_if_dirty();
         }
         self.dj.announce(
@@ -4817,6 +4826,7 @@ impl SidcraftApp {
         }
         let md5 = self.sid_file.md5.clone();
         self.library.set_rating(&md5, stars);
+        self.cached_stats = None;
         self.library.save_if_dirty();
         // Keep the "Rated Tunes" playlist in sync with the new star value, so
         // a cleared rating drops the tune and a new rating re-adds it.
@@ -4858,6 +4868,18 @@ impl SidcraftApp {
                 Err(e) => self.set_status(format!("Could not open history entry: {e}")),
             },
             Err(e) => self.set_status(format!("Could not fetch history entry: {e}")),
+        }
+    }
+
+    pub fn play_stats_tune(&mut self, source: String) {
+        self.cancel_sleep_timer();
+        let mirror = self.hvsc_browser.base_url.clone();
+        match playlist::fetch_sid_bytes_with_fallback(&source, &mirror) {
+            Ok(bytes) => match SidFile::parse(&bytes) {
+                Ok(sid) => self.load_sid_direct(sid, None, Some(source)),
+                Err(error) => self.set_status(format!("Could not open statistics tune: {error}")),
+            },
+            Err(error) => self.set_status(format!("Could not fetch statistics tune: {error}")),
         }
     }
 
