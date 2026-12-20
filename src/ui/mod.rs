@@ -2245,6 +2245,33 @@ impl SidcraftApp {
                                 ui.with_layout(Layout::top_down(Align::Min), |ui| {
                                     ui.set_width(page_width);
 
+                                    let is_8580 = matches!(
+                                        self.chip_models.first(),
+                                        Some(ChipModel::Mos8580)
+                                    );
+                                    if let Some(tex) = chip_marking_texture(ui.ctx(), is_8580) {
+                                        let size = tex.size_vec2() * 0.5;
+                                        let card_bottom_right = egui::pos2(
+                                            ui.cursor().min.x + page_width + CARD_MARGIN,
+                                            ui.cursor().min.y - CARD_MARGIN
+                                                + self.player_card_height,
+                                        );
+                                        let margin = vec2(12.0, 12.0);
+                                        let rect = Rect::from_min_size(
+                                            card_bottom_right - margin - size,
+                                            size,
+                                        );
+                                        ui.painter().image(
+                                            tex.id(),
+                                            rect,
+                                            Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            Color32::WHITE.gamma_multiply(0.05),
+                                        );
+                                    }
+
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
                                             ui.label(
@@ -5699,6 +5726,29 @@ fn qr_texture_for_url(
     Some(tex)
 }
 
+const MARKING_6581_PNG: &[u8] = include_bytes!("../../marking/6581.png");
+const MARKING_8580_PNG: &[u8] = include_bytes!("../../marking/8580.png");
+
+fn chip_marking_texture(ctx: &egui::Context, is_8580: bool) -> Option<egui::TextureHandle> {
+    let (id_name, bytes) = if is_8580 {
+        ("sidcraft-marking-8580", MARKING_8580_PNG)
+    } else {
+        ("sidcraft-marking-6581", MARKING_6581_PNG)
+    };
+    let id = egui::Id::new(id_name);
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let icon = eframe::icon_data::from_png_bytes(bytes).ok()?;
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    let tex = ctx.load_texture(id_name, image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5745,5 +5795,13 @@ mod tests {
         assert_eq!(envelope_curves.len(), envelope_states.len());
         assert!(envelope_curves.iter().all(|history| !history.is_empty()));
         assert!(envelope_states.iter().all(|history| !history.is_empty()));
+    }
+
+    #[test]
+    fn embedded_chip_markings_decode_as_png() {
+        let img_6581 = eframe::icon_data::from_png_bytes(MARKING_6581_PNG).unwrap();
+        let img_8580 = eframe::icon_data::from_png_bytes(MARKING_8580_PNG).unwrap();
+        assert!(img_6581.width > 0 && img_6581.height > 0);
+        assert!(img_8580.width > 0 && img_8580.height > 0);
     }
 }
