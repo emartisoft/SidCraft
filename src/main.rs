@@ -1199,6 +1199,10 @@ pub struct SidcraftApp {
     mini_mode: bool,
     /// Mini-player window opacity, applied to its framebuffer on all platforms.
     pub mini_opacity: f32,
+    /// Background opacity for CSDb release artwork (0.0 - 1.0).
+    pub artwork_opacity: f32,
+    /// Background opacity for SID chip markings (0.0 - 1.0).
+    pub marking_opacity: f32,
     /// Open in mini mode on the first rendered frame, then clear the request.
     mini_start_pending: bool,
     /// Open directly in the mini player on every launch.
@@ -1272,6 +1276,15 @@ pub struct SidcraftApp {
     export_job_rx: Option<Receiver<ExportMsg>>,
     /// Network player handle for WebSocket remote control & state sync.
     player_handle: player::PlayerHandle,
+    /// Tokio runtime handle and server configuration for on-demand stream/control servers.
+    rt_handle: tokio::runtime::Handle,
+    server_config: Arc<config::ServerConfig>,
+    audio_broadcast: audio::mixer::AudioBroadcast,
+    stream_task: Option<(tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+    control_task: Option<(tokio::sync::watch::Sender<bool>, tokio::task::JoinHandle<()>)>,
+    mdns_daemon: Option<mdns_sd::ServiceDaemon>,
+    pub stream_error: Option<String>,
+    pub control_error: Option<String>,
     /// Connect panel state: ports, detected LAN IP, active tab, and cached QR textures.
     pub stream_port: u16,
     pub control_port: u16,
@@ -1402,8 +1415,8 @@ impl SidcraftApp {
         startup_path: Option<PathBuf>,
         audio_broadcast: audio::mixer::AudioBroadcast,
         player_handle: player::PlayerHandle,
-        stream_port: u16,
-        control_port: u16,
+        rt_handle: tokio::runtime::Handle,
+        server_config: Arc<config::ServerConfig>,
         theme_signal: control::ThemeSignal,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
@@ -1811,6 +1824,8 @@ impl SidcraftApp {
             right_open: config.right_panel,
             mini_mode: false,
             mini_opacity: config.mini_opacity.clamp(0.25, 1.0),
+            artwork_opacity: config.artwork_opacity.clamp(0.0, 1.0),
+            marking_opacity: config.marking_opacity.clamp(0.0, 1.0),
             mini_start_pending: config.start_in_mini,
             start_in_mini: config.start_in_mini,
             mini_restore: None,
@@ -1862,9 +1877,17 @@ impl SidcraftApp {
             export_playlist_entries: Vec::new(),
             export_playlist_error: None,
             export_job_rx: None,
+            stream_port: server_config.stream_addr.port(),
+            control_port: server_config.control_addr.port(),
             player_handle,
-            stream_port,
-            control_port,
+            rt_handle,
+            server_config,
+            audio_broadcast,
+            stream_task: None,
+            control_task: None,
+            mdns_daemon: None,
+            stream_error: None,
+            control_error: None,
             connect_tab: ConnectTab::Stream,
             settings_tab: SettingsTab::Appearance,
             lan_ip: detect_lan_ip(),
@@ -1914,7 +1937,151 @@ impl SidcraftApp {
             app.set_status(error);
         }
 
+        if app.config.stream_enabled {
+            app.start_stream_server();
+        }
+        if app.config.remote_control_enabled {
+            app.start_control_server();
+        }
+        app.refresh_mdns();
+
         app
+    }
+
+    pub fn is_stream_enabled(&self) -> bool {
+        self.config.stream_enabled
+    }
+
+    pub fn is_remote_control_enabled(&self) -> bool {
+        self.config.remote_control_enabled
+    }
+
+    pub fn set_stream_enabled(&mut self, enabled: bool) {
+        if enabled == self.config.stream_enabled {
+            return;
+        }
+        if enabled {
+            if self.start_stream_server() {
+                self.config.stream_enabled = true;
+                self.config.save();
+                self.set_status("Audio stream enabled");
+            }
+        } else {
+            self.stop_stream_server();
+            self.config.stream_enabled = false;
+            self.stream_error = None;
+            self.config.save();
+            self.set_status("Audio stream disabled");
+        }
+        self.refresh_mdns();
+    }
+
+    pub fn set_remote_control_enabled(&mut self, enabled: bool) {
+        if enabled == self.config.remote_control_enabled {
+            return;
+        }
+        if enabled {
+            if self.start_control_server() {
+                self.config.remote_control_enabled = true;
+                self.config.save();
+                self.set_status("Remote control enabled");
+            }
+        } else {
+            self.stop_control_server();
+            self.config.remote_control_enabled = false;
+            self.control_error = None;
+            self.config.save();
+            self.set_status("Remote control disabled");
+        }
+        self.refresh_mdns();
+    }
+
+    fn start_stream_server(&mut self) -> bool {
+        self.stop_stream_server();
+        let cfg = Arc::clone(&self.server_config);
+        match self.rt_handle.block_on(stream::bind_stream_listener(&cfg)) {
+            Ok(listener) => {
+                let bcast = self.audio_broadcast.clone();
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                let handle = self.rt_handle.spawn(async move {
+                    let _ = stream::serve_stream(listener, bcast, cfg, rx).await;
+                });
+                self.stream_task = Some((tx, handle));
+                self.stream_error = None;
+                true
+            }
+            Err(err) => {
+                self.stream_error = Some(err.clone());
+                self.config.stream_enabled = false;
+                self.config.save();
+                self.set_status(err);
+                false
+            }
+        }
+    }
+
+    fn stop_stream_server(&mut self) {
+        if let Some((tx, handle)) = self.stream_task.take() {
+            let _ = tx.send(true);
+            let abort_handle = handle.abort_handle();
+            self.rt_handle.block_on(async move {
+                if tokio::time::timeout(Duration::from_millis(250), handle)
+                    .await
+                    .is_err()
+                {
+                    abort_handle.abort();
+                }
+            });
+        }
+    }
+
+    fn start_control_server(&mut self) -> bool {
+        self.stop_control_server();
+        let cfg = Arc::clone(&self.server_config);
+        match self.rt_handle.block_on(control::bind_control_listener(&cfg)) {
+            Ok(listener) => {
+                let ph = self.player_handle.clone();
+                let theme = self.theme_signal.clone();
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                let handle = self.rt_handle.spawn(async move {
+                    let _ = control::serve_control(listener, ph, cfg, theme, rx).await;
+                });
+                self.control_task = Some((tx, handle));
+                self.control_error = None;
+                true
+            }
+            Err(err) => {
+                self.control_error = Some(err.clone());
+                self.config.remote_control_enabled = false;
+                self.config.save();
+                self.set_status(err);
+                false
+            }
+        }
+    }
+
+    fn stop_control_server(&mut self) {
+        if let Some((tx, handle)) = self.control_task.take() {
+            let _ = tx.send(true);
+            let abort_handle = handle.abort_handle();
+            self.rt_handle.block_on(async move {
+                if tokio::time::timeout(Duration::from_millis(250), handle)
+                    .await
+                    .is_err()
+                {
+                    abort_handle.abort();
+                }
+            });
+        }
+    }
+
+    fn refresh_mdns(&mut self) {
+        self.mdns_daemon = None;
+        self.mdns_daemon = config::start_mdns(
+            &self.server_config,
+            self.config.stream_enabled,
+            self.config.remote_control_enabled,
+        );
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
@@ -1979,6 +2146,8 @@ impl SidcraftApp {
             || self.config.ekv_filter != self.ekv_filter
             || self.config.active_playlist.as_deref() != Some(active.as_ref())
             || (self.config.mini_opacity - self.mini_opacity).abs() > 0.001
+            || (self.config.artwork_opacity - self.artwork_opacity).abs() > 0.001
+            || (self.config.marking_opacity - self.marking_opacity).abs() > 0.001
             || self.config.start_in_mini != self.start_in_mini
         {
             self.config.theme = theme.to_string();
@@ -1989,6 +2158,8 @@ impl SidcraftApp {
             self.config.ekv_filter = self.ekv_filter;
             self.config.active_playlist = Some(active.into_owned());
             self.config.mini_opacity = self.mini_opacity;
+            self.config.artwork_opacity = self.artwork_opacity;
+            self.config.marking_opacity = self.marking_opacity;
             self.config.start_in_mini = self.start_in_mini;
             self.config.save();
         }
@@ -6593,63 +6764,7 @@ fn main() -> eframe::Result<()> {
     let (player_handle, player_core) =
         player::PlayerHandle::new(audio_broadcast.listeners(), voice_active);
 
-    let (stream_listener, control_listener) = match rt.block_on(async {
-        let s = stream::bind_stream_listener(&server_config).await?;
-        let c = control::bind_control_listener(&server_config).await?;
-        Ok::<_, String>((s, c))
-    }) {
-        Ok(listeners) => listeners,
-        Err(_e) => {
-            // tracing::error!("{_e}");
-            // eprintln!("{_e}");
-            std::process::exit(1);
-        }
-    };
-
-    if let Some(ref _token) = server_config.token {
-        // println!("Using configured access token.");
-        // println!(
-        //     "Audio Stream: http://{}/stream?token={}",
-        //     server_config.stream_addr, _token
-        // );
-        // println!(
-        //     "Raw PCM:      http://{}/pcm?token={}",
-        //     server_config.stream_addr, _token
-        // );
-        // println!(
-        //     "Control UI:   http://{}/?token={}",
-        //     server_config.control_addr, _token
-        // );
-    } else {
-        // println!("Audio Stream: http://{}/stream", server_config.stream_addr);
-        // println!("Raw PCM:      http://{}/pcm", server_config.stream_addr);
-        // println!("Control UI:   http://{}/", server_config.control_addr);
-    }
-
     rt.spawn(player_core.run());
-
-    {
-        let bcast = audio_broadcast.clone();
-        let cfg = Arc::clone(&server_config);
-        rt.spawn(async move {
-            if let Err(_e) = stream::serve_stream(stream_listener, bcast, cfg).await {
-                // tracing::error!("{_e}");
-            }
-        });
-    }
-
-    {
-        let ph = player_handle.clone();
-        let cfg = Arc::clone(&server_config);
-        let theme = theme_signal.clone();
-        rt.spawn(async move {
-            if let Err(_e) = control::serve_control(control_listener, ph, cfg, theme).await {
-                // tracing::error!("{_e}");
-            }
-        });
-    }
-
-    let _mdns_daemon = config::start_mdns(&server_config);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("SidCraft")
@@ -6684,8 +6799,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    let stream_port = server_config.stream_addr.port();
-    let control_port = server_config.control_addr.port();
+    let rt_handle = rt.handle().clone();
     let res = eframe::run_native(
         "SidCraft",
         native_options,
@@ -6695,14 +6809,13 @@ fn main() -> eframe::Result<()> {
                 startup_path,
                 audio_broadcast,
                 player_handle,
-                stream_port,
-                control_port,
+                rt_handle,
+                Arc::clone(&server_config),
                 theme_signal,
             )))
         }),
     );
 
-    drop(_mdns_daemon);
     rt.shutdown_timeout(Duration::from_secs(1));
     res
 }

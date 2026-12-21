@@ -461,6 +461,10 @@ pub fn apply(ctx: &egui::Context, kind: ThemeKind, accent: AccentColor) {
         style.spacing.button_padding = egui::vec2(10.0, 5.0);
         style.spacing.interact_size = egui::vec2(28.0, 26.0);
         style.spacing.menu_margin = egui::Margin::same(6);
+        // Keep vertical scrollbars clear of adjacent SidePanel resize grab zones
+        // (resize_grab_radius_side defaults to 5 px) so hovering between them
+        // cannot oscillate between scrollbar hover and panel-resize hover.
+        style.spacing.scroll.bar_outer_margin = 8.0;
         style.visuals.window_shadow = egui::Shadow {
             offset: [0, 8],
             blur: 28,

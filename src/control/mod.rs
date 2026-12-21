@@ -74,6 +74,7 @@ struct ControlState {
     player: PlayerHandle,
     config: Arc<ServerConfig>,
     theme: ThemeSignal,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -137,8 +138,14 @@ pub async fn serve_control(
     player: PlayerHandle,
     config: Arc<ServerConfig>,
     theme: ThemeSignal,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let state = ControlState { player, config, theme };
+    let state = ControlState {
+        player,
+        config,
+        theme,
+        shutdown: shutdown.clone(),
+    };
     let app = Router::new()
         .route("/", get(index_handler))
         .route("/ws", get(ws_handler))
@@ -149,6 +156,9 @@ pub async fn serve_control(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        let _ = shutdown.wait_for(|&stopped| stopped).await;
+    })
     .await
     .map_err(|e| format!("Control server error: {e}"))
 }
@@ -221,7 +231,10 @@ async fn ws_handler(
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, peer, state.player, state.theme))
+    let shutdown = state.shutdown.clone();
+    ws.on_upgrade(move |socket| {
+        handle_ws_connection(socket, peer, state.player, state.theme, shutdown)
+    })
 }
 
 async fn handle_ws_connection(
@@ -229,6 +242,7 @@ async fn handle_ws_connection(
     _peer: SocketAddr,
     player: PlayerHandle,
     theme: ThemeSignal,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
     // tracing::info!(%_peer, "Control WebSocket connected");
     let mut state_rx = player.state_rx.clone();
@@ -241,7 +255,17 @@ async fn handle_ws_connection(
     }
 
     loop {
+        if *shutdown.borrow() {
+            let _ = socket.send(Message::Close(None)).await;
+            break;
+        }
         tokio::select! {
+            res = shutdown.changed() => {
+                if res.is_err() || *shutdown.borrow() {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             changed = state_rx.changed() => {
                 match changed {
                     Ok(()) => {

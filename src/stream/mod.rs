@@ -35,6 +35,7 @@ const LAG_WINDOW: Duration = Duration::from_secs(10);
 struct StreamState {
     broadcast: AudioBroadcast,
     config: Arc<ServerConfig>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -80,8 +81,13 @@ pub async fn serve_stream(
     listener: TcpListener,
     broadcast: AudioBroadcast,
     config: Arc<ServerConfig>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let state = StreamState { broadcast, config };
+    let state = StreamState {
+        broadcast,
+        config,
+        shutdown: shutdown.clone(),
+    };
     let app = Router::new()
         .route("/stream", get(stream_wav_handler))
         .route("/pcm", get(stream_pcm_handler))
@@ -91,6 +97,9 @@ pub async fn serve_stream(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        let _ = shutdown.wait_for(|&stopped| stopped).await;
+    })
     .await
     .map_err(|e| format!("Audio stream server error: {e}"))
 }
@@ -152,6 +161,7 @@ fn build_audio_response(state: StreamState, peer: SocketAddr, with_wav_header: b
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(16);
     let mut bcast_rx = state.broadcast.subscribe();
     let listeners = state.broadcast.listeners();
+    let mut shutdown = state.shutdown;
 
     tokio::spawn(async move {
         let _guard = ListenerGuard::new(listeners, peer);
@@ -166,38 +176,48 @@ fn build_audio_response(state: StreamState, peer: SocketAddr, with_wav_header: b
         let mut lag_timestamps: VecDeque<Instant> = VecDeque::new();
 
         loop {
-            match bcast_rx.recv().await {
-                Ok(pcm_bytes) => {
-                    if tx.send(Ok(pcm_bytes)).await.is_err() {
+            if *shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
                         break;
                     }
                 }
-                Err(broadcast::error::RecvError::Lagged(_skipped)) => {
-                    // tracing::warn!(
-                    //     %peer,
-                    //     skipped_blocks = _skipped,
-                    //     "Slow audio stream client lagged"
-                    // );
-                    let now = Instant::now();
-                    lag_timestamps.push_back(now);
-                    while let Some(&front) = lag_timestamps.front() {
-                        if now.duration_since(front) > LAG_WINDOW {
-                            lag_timestamps.pop_front();
-                        } else {
+                msg = bcast_rx.recv() => match msg {
+                    Ok(pcm_bytes) => {
+                        if tx.send(Ok(pcm_bytes)).await.is_err() {
                             break;
                         }
                     }
-                    if lag_timestamps.len() > MAX_LAG_EVENTS_IN_WINDOW {
+                    Err(broadcast::error::RecvError::Lagged(_skipped)) => {
                         // tracing::warn!(
                         //     %peer,
-                        //     lag_events = lag_timestamps.len(),
-                        //     "Closing persistently slow audio stream client"
+                        //     skipped_blocks = _skipped,
+                        //     "Slow audio stream client lagged"
                         // );
+                        let now = Instant::now();
+                        lag_timestamps.push_back(now);
+                        while let Some(&front) = lag_timestamps.front() {
+                            if now.duration_since(front) > LAG_WINDOW {
+                                lag_timestamps.pop_front();
+                            } else {
+                                break;
+                            }
+                        }
+                        if lag_timestamps.len() > MAX_LAG_EVENTS_IN_WINDOW {
+                            // tracing::warn!(
+                            //     %peer,
+                            //     lag_events = lag_timestamps.len(),
+                            //     "Closing persistently slow audio stream client"
+                            // );
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
                         break;
                     }
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    break;
                 }
             }
         }

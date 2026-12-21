@@ -37,6 +37,14 @@ const fn default_mini_opacity() -> f32 {
     0.9
 }
 
+const fn default_artwork_opacity() -> f32 {
+    0.1
+}
+
+const fn default_marking_opacity() -> f32 {
+    0.05
+}
+
 const fn default_volume() -> f32 {
     1.0
 }
@@ -170,6 +178,18 @@ pub struct Config {
     /// Fresh installs start at 0.9 (90%); existing saved values are kept.
     #[serde(default = "default_mini_opacity")]
     pub mini_opacity: f32,
+    /// Background opacity for CSDb release artwork (0.0 - 1.0).
+    #[serde(default = "default_artwork_opacity")]
+    pub artwork_opacity: f32,
+    /// Background opacity for SID chip markings (0.0 - 1.0).
+    #[serde(default = "default_marking_opacity")]
+    pub marking_opacity: f32,
+    /// Whether the LAN audio stream HTTP server is enabled.
+    #[serde(default)]
+    pub stream_enabled: bool,
+    /// Whether the WebSocket remote control server is enabled.
+    #[serde(default)]
+    pub remote_control_enabled: bool,
     /// Show the selected visualiser in the mini player.
     #[serde(default = "default_true")]
     pub mini_show_visualizer: bool,
@@ -248,6 +268,10 @@ impl Default for Config {
             mini_width: None,
             mini_height: None,
             mini_opacity: default_mini_opacity(),
+            artwork_opacity: default_artwork_opacity(),
+            marking_opacity: default_marking_opacity(),
+            stream_enabled: false,
+            remote_control_enabled: false,
             mini_show_visualizer: true,
             mini_always_on_top: true,
             start_in_mini: false,
@@ -426,5 +450,26 @@ mod tests {
         assert_eq!(loaded.volume, 0.42);
         assert!(!loaded.mini_show_visualizer);
         assert!(!loaded.mini_always_on_top);
+    }
+
+    #[test]
+    fn connect_servers_default_disabled_and_opacities_round_trip() {
+        let mut config = Config::default();
+        assert!(!config.stream_enabled);
+        assert!(!config.remote_control_enabled);
+        assert!((config.artwork_opacity - 0.1).abs() < f32::EPSILON);
+        assert!((config.marking_opacity - 0.05).abs() < f32::EPSILON);
+
+        config.stream_enabled = true;
+        config.remote_control_enabled = true;
+        config.artwork_opacity = 0.35;
+        config.marking_opacity = 0.25;
+
+        let saved = toml::to_string(&config).unwrap();
+        let loaded: Config = toml::from_str(&saved).unwrap();
+        assert!(loaded.stream_enabled);
+        assert!(loaded.remote_control_enabled);
+        assert!((loaded.artwork_opacity - 0.35).abs() < 1e-6);
+        assert!((loaded.marking_opacity - 0.25).abs() < 1e-6);
     }
 }

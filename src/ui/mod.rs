@@ -64,7 +64,12 @@ fn paint_release_artwork(
     reveal_started_at: Option<Instant>,
     reveal_order: &[usize],
     panel_rect: Rect,
+    opacity: f32,
 ) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return;
+    }
     let Some(texture) = texture else {
         return;
     };
@@ -89,7 +94,7 @@ fn paint_release_artwork(
     mesh.add_rect_with_uv(
         image_rect,
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE.gamma_multiply(0.1),
+        Color32::WHITE.gamma_multiply(opacity),
     );
     let center = image_rect.center();
     let rotation = -15.0_f32.to_radians();
@@ -612,6 +617,7 @@ impl SidcraftApp {
                     self.release_artwork_reveal_started_at,
                     &self.release_artwork_reveal_order,
                     ui.max_rect(),
+                    self.artwork_opacity,
                 );
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -1600,6 +1606,7 @@ impl SidcraftApp {
                     self.release_artwork_reveal_started_at,
                     &self.release_artwork_reveal_order,
                     ui.max_rect(),
+                    self.artwork_opacity,
                 );
 
                 egui::Frame::NONE
@@ -2249,27 +2256,30 @@ impl SidcraftApp {
                                         self.chip_models.first(),
                                         Some(ChipModel::Mos8580)
                                     );
-                                    if let Some(tex) = chip_marking_texture(ui.ctx(), is_8580) {
-                                        let size = tex.size_vec2() * 0.5;
-                                        let card_bottom_right = egui::pos2(
-                                            ui.cursor().min.x + page_width + CARD_MARGIN,
-                                            ui.cursor().min.y - CARD_MARGIN
-                                                + self.player_card_height,
-                                        );
-                                        let margin = vec2(12.0, 12.0);
-                                        let rect = Rect::from_min_size(
-                                            card_bottom_right - margin - size,
-                                            size,
-                                        );
-                                        ui.painter().image(
-                                            tex.id(),
-                                            rect,
-                                            Rect::from_min_max(
-                                                egui::pos2(0.0, 0.0),
-                                                egui::pos2(1.0, 1.0),
-                                            ),
-                                            Color32::WHITE.gamma_multiply(0.05),
-                                        );
+                                    let marking_opacity = self.marking_opacity.clamp(0.0, 1.0);
+                                    if marking_opacity > 0.0 {
+                                        if let Some(tex) = chip_marking_texture(ui.ctx(), is_8580) {
+                                            let size = tex.size_vec2() * 0.5;
+                                            let card_bottom_right = egui::pos2(
+                                                ui.cursor().min.x + page_width + CARD_MARGIN,
+                                                ui.cursor().min.y - CARD_MARGIN
+                                                    + self.player_card_height,
+                                            );
+                                            let margin = vec2(12.0, 12.0);
+                                            let rect = Rect::from_min_size(
+                                                card_bottom_right - margin - size,
+                                                size,
+                                            );
+                                            ui.painter().image(
+                                                tex.id(),
+                                                rect,
+                                                Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE.gamma_multiply(marking_opacity),
+                                            );
+                                        }
                                     }
 
                                     ui.horizontal(|ui| {
@@ -4636,11 +4646,19 @@ impl SidcraftApp {
                             .inner_margin(Margin::same(20))
                             .show(ui, |ui| match self.connect_tab {
                                 ConnectTab::Stream => {
-                                    ui.label(
-                                        RichText::new("Live Audio Stream (LAN)")
-                                            .font(theme::semibold(16.0))
-                                            .color(t.text),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("Live Audio Stream (LAN)")
+                                                .font(theme::semibold(16.0))
+                                                .color(t.text),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let mut enabled = self.is_stream_enabled();
+                                            if ui.checkbox(&mut enabled, "Enable Stream").changed() {
+                                                self.set_stream_enabled(enabled);
+                                            }
+                                        });
+                                    });
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(
@@ -4650,108 +4668,135 @@ impl SidcraftApp {
                                         .font(theme::regular(13.0))
                                         .color(t.text_muted),
                                     );
+                                    if let Some(err) = &self.stream_error {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(err)
+                                                .font(theme::regular(12.5))
+                                                .color(Color32::from_rgb(0xDD, 0x4F, 0x4B)),
+                                        );
+                                    }
                                     ui.add_space(16.0);
 
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.set_min_width(340.0);
-                                            ui.label(
-                                                RichText::new("WAV Stream URL (Browser / VLC)")
-                                                    .font(theme::medium(12.5))
-                                                    .color(t.text),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                let mut url_buf = stream_url.clone();
-                                                ui.add(
-                                                    egui::TextEdit::singleline(&mut url_buf)
-                                                        .font(theme::mono(12.5))
-                                                        .desired_width(300.0),
+                                    if !self.is_stream_enabled() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Audio stream is disabled. Enable it above to start listening on port {}.",
+                                                self.stream_port
+                                            ))
+                                            .font(theme::regular(13.0))
+                                            .color(t.text_faint),
+                                        );
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_min_width(340.0);
+                                                ui.label(
+                                                    RichText::new("WAV Stream URL (Browser / VLC)")
+                                                        .font(theme::medium(12.5))
+                                                        .color(t.text),
                                                 );
-                                                if ui.button("Copy").clicked() {
-                                                    ui.ctx().copy_text(stream_url.clone());
-                                                    self.set_status("Stream URL copied");
-                                                }
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    let mut url_buf = stream_url.clone();
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut url_buf)
+                                                            .font(theme::mono(12.5))
+                                                            .desired_width(300.0),
+                                                    );
+                                                    if ui.button("Copy").clicked() {
+                                                        ui.ctx().copy_text(stream_url.clone());
+                                                        self.set_status("Stream URL copied");
+                                                    }
+                                                });
+
+                                                ui.add_space(12.0);
+                                                ui.label(
+                                                    RichText::new("Raw PCM URL (ffplay / Custom Clients)")
+                                                        .font(theme::medium(12.5))
+                                                        .color(t.text),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    let mut pcm_buf = pcm_url.clone();
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut pcm_buf)
+                                                            .font(theme::mono(12.5))
+                                                            .desired_width(300.0),
+                                                    );
+                                                    if ui.button("Copy").clicked() {
+                                                        ui.ctx().copy_text(pcm_url.clone());
+                                                        self.set_status("PCM URL copied");
+                                                    }
+                                                });
+
+                                                ui.add_space(12.0);
+                                                let ffplay_cmd = format!(
+                                                    "ffplay -f s16le -ar 44100 -ch_layout stereo \"{pcm_url}\""
+                                                );
+                                                ui.label(
+                                                    RichText::new("How to play with ffplay:")
+                                                        .font(theme::medium(12.0))
+                                                        .color(t.text_muted),
+                                                );
+                                                ui.horizontal(|ui| {
+                                                    let mut cmd_buf = ffplay_cmd.clone();
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut cmd_buf)
+                                                            .font(theme::mono(11.5))
+                                                            .desired_width(300.0),
+                                                    );
+                                                    if ui.button("Copy").clicked() {
+                                                        ui.ctx().copy_text(ffplay_cmd);
+                                                        self.set_status("ffplay command copied");
+                                                    }
+                                                });
                                             });
 
-                                            ui.add_space(12.0);
-                                            ui.label(
-                                                RichText::new("Raw PCM URL (ffplay / Custom Clients)")
-                                                    .font(theme::medium(12.5))
-                                                    .color(t.text),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                let mut pcm_buf = pcm_url.clone();
-                                                ui.add(
-                                                    egui::TextEdit::singleline(&mut pcm_buf)
-                                                        .font(theme::mono(12.5))
-                                                        .desired_width(300.0),
-                                                );
-                                                if ui.button("Copy").clicked() {
-                                                    ui.ctx().copy_text(pcm_url.clone());
-                                                    self.set_status("PCM URL copied");
-                                                }
-                                            });
+                                            ui.add_space(24.0);
 
-                                            ui.add_space(12.0);
-                                            let ffplay_cmd = format!(
-                                                "ffplay -f s16le -ar 44100 -ch_layout stereo \"{pcm_url}\""
-                                            );
-                                            ui.label(
-                                                RichText::new("How to play with ffplay:")
-                                                    .font(theme::medium(12.0))
-                                                    .color(t.text_muted),
-                                            );
-                                            ui.horizontal(|ui| {
-                                                let mut cmd_buf = ffplay_cmd.clone();
-                                                ui.add(
-                                                    egui::TextEdit::singleline(&mut cmd_buf)
-                                                        .font(theme::mono(11.5))
-                                                        .desired_width(300.0),
-                                                );
-                                                if ui.button("Copy").clicked() {
-                                                    ui.ctx().copy_text(ffplay_cmd);
-                                                    self.set_status("ffplay command copied");
+                                            ui.vertical_centered(|ui| {
+                                                if let Some(tex) = qr_texture_for_url(
+                                                    &ctx,
+                                                    &mut self.qr_stream_tex,
+                                                    &stream_url,
+                                                    "qr-stream",
+                                                ) {
+                                                    egui::Frame::NONE
+                                                        .fill(Color32::WHITE)
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(Margin::same(8))
+                                                        .show(ui, |ui| {
+                                                            ui.image(egui::load::SizedTexture::new(
+                                                                tex.id(),
+                                                                vec2(170.0, 170.0),
+                                                            ));
+                                                        });
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        RichText::new("Scan to open /stream")
+                                                            .font(theme::regular(11.5))
+                                                            .color(t.text_faint),
+                                                    );
                                                 }
                                             });
                                         });
-
-                                        ui.add_space(24.0);
-
-                                        ui.vertical_centered(|ui| {
-                                            if let Some(tex) = qr_texture_for_url(
-                                                &ctx,
-                                                &mut self.qr_stream_tex,
-                                                &stream_url,
-                                                "qr-stream",
-                                            ) {
-                                                egui::Frame::NONE
-                                                    .fill(Color32::WHITE)
-                                                    .corner_radius(CornerRadius::same(8))
-                                                    .inner_margin(Margin::same(8))
-                                                    .show(ui, |ui| {
-                                                        ui.image(egui::load::SizedTexture::new(
-                                                            tex.id(),
-                                                            vec2(170.0, 170.0),
-                                                        ));
-                                                    });
-                                                ui.add_space(6.0);
-                                                ui.label(
-                                                    RichText::new("Scan to open /stream")
-                                                        .font(theme::regular(11.5))
-                                                        .color(t.text_faint),
-                                                );
+                                    }
+                                }
+                                ConnectTab::Control => {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("WebSocket Remote Control")
+                                                .font(theme::semibold(16.0))
+                                                .color(t.text),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let mut enabled = self.is_remote_control_enabled();
+                                            if ui.checkbox(&mut enabled, "Enable Remote Control").changed() {
+                                                self.set_remote_control_enabled(enabled);
                                             }
                                         });
                                     });
-                                }
-                                ConnectTab::Control => {
-                                    ui.label(
-                                        RichText::new("WebSocket Remote Control")
-                                            .font(theme::semibold(16.0))
-                                            .color(t.text),
-                                    );
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new(
@@ -4761,78 +4806,97 @@ impl SidcraftApp {
                                         .font(theme::regular(13.0))
                                         .color(t.text_muted),
                                     );
+                                    if let Some(err) = &self.control_error {
+                                        ui.add_space(10.0);
+                                        ui.label(
+                                            RichText::new(err)
+                                                .font(theme::regular(12.5))
+                                                .color(Color32::from_rgb(0xDD, 0x4F, 0x4B)),
+                                        );
+                                    }
                                     ui.add_space(16.0);
 
-                                    ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.set_min_width(340.0);
-                                            ui.label(
-                                                RichText::new("Remote Control URL")
-                                                    .font(theme::medium(12.5))
-                                                    .color(t.text),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                let mut ctrl_buf = control_url.clone();
-                                                ui.add(
-                                                    egui::TextEdit::singleline(&mut ctrl_buf)
-                                                        .font(theme::mono(12.5))
-                                                        .desired_width(300.0),
+                                    if !self.is_remote_control_enabled() {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Remote control is disabled. Enable it above to start listening on port {}.",
+                                                self.control_port
+                                            ))
+                                            .font(theme::regular(13.0))
+                                            .color(t.text_faint),
+                                        );
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_min_width(340.0);
+                                                ui.label(
+                                                    RichText::new("Remote Control URL")
+                                                        .font(theme::medium(12.5))
+                                                        .color(t.text),
                                                 );
-                                                if ui.button("Copy").clicked() {
-                                                    ui.ctx().copy_text(control_url.clone());
-                                                    self.set_status("Control URL copied");
+                                                ui.add_space(4.0);
+                                                ui.horizontal(|ui| {
+                                                    let mut ctrl_buf = control_url.clone();
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(&mut ctrl_buf)
+                                                            .font(theme::mono(12.5))
+                                                            .desired_width(300.0),
+                                                    );
+                                                    if ui.button("Copy").clicked() {
+                                                        ui.ctx().copy_text(control_url.clone());
+                                                        self.set_status("Control URL copied");
+                                                    }
+                                                });
+
+                                                ui.add_space(14.0);
+                                                ui.label(
+                                                    RichText::new("How to use:")
+                                                        .font(theme::medium(12.5))
+                                                        .color(t.text),
+                                                );
+                                                ui.add_space(4.0);
+                                                for tip in [
+                                                    "1. Ensure your phone or device is on the same Wi-Fi / LAN.",
+                                                    "2. Scan the QR code or type the URL into your browser.",
+                                                    "3. Track info, composer, DJ status, and playlists sync live.",
+                                                ] {
+                                                    ui.label(
+                                                        RichText::new(tip)
+                                                            .font(theme::regular(12.5))
+                                                            .color(t.text_muted),
+                                                    );
                                                 }
                                             });
 
-                                            ui.add_space(14.0);
-                                            ui.label(
-                                                RichText::new("How to use:")
-                                                    .font(theme::medium(12.5))
-                                                    .color(t.text),
-                                            );
-                                            ui.add_space(4.0);
-                                            for tip in [
-                                                "1. Ensure your phone or device is on the same Wi-Fi / LAN.",
-                                                "2. Scan the QR code or type the URL into your browser.",
-                                                "3. Track info, composer, DJ status, and playlists sync live.",
-                                            ] {
-                                                ui.label(
-                                                    RichText::new(tip)
-                                                        .font(theme::regular(12.5))
-                                                        .color(t.text_muted),
-                                                );
-                                            }
-                                        });
+                                            ui.add_space(24.0);
 
-                                        ui.add_space(24.0);
-
-                                        ui.vertical_centered(|ui| {
-                                            if let Some(tex) = qr_texture_for_url(
-                                                &ctx,
-                                                &mut self.qr_control_tex,
-                                                &control_url,
-                                                "qr-control",
-                                            ) {
-                                                egui::Frame::NONE
-                                                    .fill(Color32::WHITE)
-                                                    .corner_radius(CornerRadius::same(8))
-                                                    .inner_margin(Margin::same(8))
-                                                    .show(ui, |ui| {
-                                                        ui.image(egui::load::SizedTexture::new(
-                                                            tex.id(),
-                                                            vec2(170.0, 170.0),
-                                                        ));
-                                                    });
-                                                ui.add_space(6.0);
-                                                ui.label(
-                                                    RichText::new("Scan to open Remote Control")
-                                                        .font(theme::regular(11.5))
-                                                        .color(t.text_faint),
-                                                );
-                                            }
+                                            ui.vertical_centered(|ui| {
+                                                if let Some(tex) = qr_texture_for_url(
+                                                    &ctx,
+                                                    &mut self.qr_control_tex,
+                                                    &control_url,
+                                                    "qr-control",
+                                                ) {
+                                                    egui::Frame::NONE
+                                                        .fill(Color32::WHITE)
+                                                        .corner_radius(CornerRadius::same(8))
+                                                        .inner_margin(Margin::same(8))
+                                                        .show(ui, |ui| {
+                                                            ui.image(egui::load::SizedTexture::new(
+                                                                tex.id(),
+                                                                vec2(170.0, 170.0),
+                                                            ));
+                                                        });
+                                                    ui.add_space(6.0);
+                                                    ui.label(
+                                                        RichText::new("Scan to open Remote Control")
+                                                            .font(theme::regular(11.5))
+                                                            .color(t.text_faint),
+                                                    );
+                                                }
+                                            });
                                         });
-                                    });
+                                    }
                                 }
                             });
                     });
@@ -4937,6 +5001,48 @@ impl SidcraftApp {
                             if mode != self.viz_mode {
                                 self.viz_mode = mode;
                             }
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new("CSDb artwork opacity")
+                                    .font(theme::medium(12.5))
+                                    .color(t.text),
+                            );
+                            let mut artwork_opacity = self.artwork_opacity;
+                            crate::theme::slider(
+                                ui,
+                                egui::Slider::new(&mut artwork_opacity, 0.0..=1.0)
+                                    .text("")
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            if (artwork_opacity - self.artwork_opacity).abs() > 0.001 {
+                                self.artwork_opacity = artwork_opacity;
+                            }
+                            ui.label(
+                                RichText::new("Background opacity of CSDb release artwork in the inspector and mini player.")
+                                    .font(theme::regular(11.5))
+                                    .color(t.text_faint),
+                            );
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new("Chip marking opacity")
+                                    .font(theme::medium(12.5))
+                                    .color(t.text),
+                            );
+                            let mut marking_opacity = self.marking_opacity;
+                            crate::theme::slider(
+                                ui,
+                                egui::Slider::new(&mut marking_opacity, 0.0..=1.0)
+                                    .text("")
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            if (marking_opacity - self.marking_opacity).abs() > 0.001 {
+                                self.marking_opacity = marking_opacity;
+                            }
+                            ui.label(
+                                RichText::new("Background opacity of the 6581/8580 chip marking on the player card.")
+                                    .font(theme::regular(11.5))
+                                    .color(t.text_faint),
+                            );
                         });
 
                         #[cfg(target_os = "linux")]
