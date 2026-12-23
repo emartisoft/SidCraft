@@ -3,22 +3,40 @@
 
 //! CSDb lookup for the releases that use a SID file from HVSC.
 //!
-//! The browser page is server-rendered, so the same table the original
-//! chromiumoxide-based helper read can be fetched and parsed with `ureq` and
-//! `scraper` without starting a second browser inside SidCraft.
+//! CSDb protects its HTML pages with a browser challenge, so SidCraft uses the
+//! public CSDb webservice for the SID entry and release list. The webservice is
+//! requested with SidCraft's own user agent and the result is cached by the
+//! caller where appropriate (artwork is cached on disk).
 
-use scraper::{ElementRef, Html, Selector, node::Node};
+use quick_xml::Reader;
+use quick_xml::events::Event;
+use scraper::{Html, Selector};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Base address used for every CSDb link shown in the dialog.
 pub const CSDB_BASE: &str = "https://csdb.dk";
 
-/// Search endpoint that resolves an HVSC path to its CSDb SID entry.
+/// Search endpoint that resolves an HVSC path to its CSDb SID id.
 const SEARCH_URL: &str = "https://csdb.dk/search/?seinsel=sids&search=";
-const RELEASE_HTML_LIMIT: u64 = 2048;
+
+/// XML endpoint that returns a CSDb SID entry and the releases using it.
+const WEBSERVICE_URL: &str = "https://csdb.dk/webservice/?type=sid&id=";
+
+/// CSDb's webservice asks clients to identify themselves with a program name
+/// and a way to reach the author.
+const USER_AGENT: &str = concat!(
+    "SidCraft/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/emartisoft/SidCraft; dtemarti@gmail.com)"
+);
+
+const MAX_SEARCH_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_ARTWORK_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_ARTWORK_DIMENSION: u32 = 4096;
 
@@ -47,19 +65,17 @@ pub fn url_for(path: &str) -> String {
     }
 }
 
-/// Fetches the CSDb page for `sid_path` and parses its release table.
+/// Fetches the CSDb release list for `sid_path`.
 pub fn fetch_releases(sid_path: &str) -> Result<Vec<SidRelease>, String> {
-    let url = format!("{SEARCH_URL}{}", encode_search_value(sid_path));
-    let response = ureq::get(&url)
-        .call()
-        .map_err(|e| format!("CSDb request failed: {e}"))?;
-    let mut html = String::new();
-    response
-        .into_body()
-        .into_reader()
-        .read_to_string(&mut html)
-        .map_err(|e| format!("Could not read CSDb response: {e}"))?;
-    parse_releases(&html)
+    let sid_id = resolve_sid_id(sid_path)?;
+    // Depth 3 is needed for the group/scener names on each release.
+    let xml = fetch_sid_xml(&sid_id, 3)?;
+    let parsed = parse_sid_xml(&xml)?;
+    Ok(parsed
+        .releases
+        .into_iter()
+        .filter_map(XmlRelease::into_sid_release)
+        .collect())
 }
 
 /// Looks up artwork by the SID file's stable content hash before using CSDb.
@@ -95,24 +111,18 @@ pub fn fetch_artwork(
         return Ok(None);
     };
 
-    let releases = fetch_releases(sid_path)?;
-    let Some(release) = releases.last() else {
-        return Ok(None);
-    };
-
-    let release_url = url_for(&release.release_path);
-    let response = ureq::get(&release_url)
-        .call()
-        .map_err(|error| format!("CSDb release page request failed: {error}"))?;
-    let mut html = Vec::with_capacity(RELEASE_HTML_LIMIT as usize);
-    response
-        .into_body()
-        .into_reader()
-        .take(RELEASE_HTML_LIMIT)
-        .read_to_end(&mut html)
-        .map_err(|error| format!("Could not read CSDb release page: {error}"))?;
-    let html = String::from_utf8_lossy(&html);
-    let Some(image_url) = parse_og_image(&html) else {
+    let sid_id = resolve_sid_id(sid_path)?;
+    // Depth 2 is enough for each release's ScreenShot URL.
+    let xml = fetch_sid_xml(&sid_id, 2)?;
+    let parsed = parse_sid_xml(&xml)?;
+    let Some(image_url) = parsed
+        .releases
+        .iter()
+        .rev()
+        .map(|release| release.screenshot.trim())
+        .find(|url| !url.is_empty())
+        .map(str::to_string)
+    else {
         return Ok(None);
     };
     let Some(extension) = artwork_extension(&image_url) else {
@@ -129,22 +139,22 @@ pub fn fetch_artwork(
             && let Ok(image) = decode_artwork(&bytes)
         {
             if let Some(sid_cache_path) = sid_cache_path.as_ref() {
-                fs::write(sid_cache_path, &bytes).map_err(|error| {
-                    format!("Could not update CSDb SID artwork cache: {error}")
-                })?;
+                fs::write(sid_cache_path, &bytes)
+                    .map_err(|error| format!("Could not update CSDb SID artwork cache: {error}"))?;
             }
             if let Some(md5_cache_path) = md5_cache_path.as_ref() {
-                fs::write(md5_cache_path, &bytes).map_err(|error| {
-                    format!("Could not update CSDb SID artwork cache: {error}")
-                })?;
+                fs::write(md5_cache_path, &bytes)
+                    .map_err(|error| format!("Could not update CSDb SID artwork cache: {error}"))?;
             }
             return Ok(Some(image));
         }
     }
 
-    let response = ureq::get(&image_url)
+    let response = http_agent(5)
+        .get(&image_url)
+        .header("User-Agent", USER_AGENT)
         .call()
-        .map_err(|error| format!("CSDb release artwork request failed: {error}"))?;
+        .map_err(|error| csdb_http_error("CSDb release artwork request", error))?;
     let mut bytes = Vec::new();
     response
         .into_body()
@@ -169,28 +179,346 @@ pub fn fetch_artwork(
     Ok(Some(image))
 }
 
+fn http_agent(max_redirects: u32) -> ureq::Agent {
+    ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .timeout_per_read(Some(Duration::from_secs(20)))
+            .max_redirects(max_redirects)
+            .build(),
+    )
+}
+
+fn csdb_http_error(context: &str, error: ureq::Error) -> String {
+    match &error {
+        ureq::Error::StatusCode(429) => {
+            format!("{context}: CSDb is rate limiting requests, try again later")
+        }
+        ureq::Error::StatusCode(code) => format!("{context} failed (HTTP {code})"),
+        _ => format!("{context} failed: {error}"),
+    }
+}
+
+/// Resolves an HVSC path such as `/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid`
+/// to its CSDb SID id using CSDb's search redirect.
+fn resolve_sid_id(sid_path: &str) -> Result<String, String> {
+    let url = format!("{SEARCH_URL}{}", encode_search_value(sid_path));
+    let response = http_agent(0)
+        .get(&url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|error| csdb_http_error("CSDb search", error))?;
+    let status = response.status().as_u16();
+    if (300..400).contains(&status)
+        && let Some(location) = response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+        && let Some(id) = sid_id_from_path(location)
+    {
+        return Ok(id);
+    }
+
+    let mut html = String::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(MAX_SEARCH_BYTES)
+        .read_to_string(&mut html)
+        .map_err(|error| format!("Could not read CSDb search response: {error}"))?;
+    if html.contains("Making sure you're not a bot") {
+        return Err("CSDb blocked the request with a browser verification page".to_string());
+    }
+    parse_search_result_id(&html, sid_path)
+        .ok_or_else(|| format!("No CSDb SID entry was found for {sid_path}"))
+}
+
+/// Fetches the CSDb webservice XML for a SID entry.
+fn fetch_sid_xml(sid_id: &str, depth: u8) -> Result<String, String> {
+    let url = format!("{WEBSERVICE_URL}{sid_id}&depth={depth}");
+    let response = http_agent(5)
+        .get(&url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .map_err(|error| csdb_http_error("CSDb webservice request", error))?;
+    let mut xml = String::new();
+    response
+        .into_body()
+        .into_reader()
+        .take(MAX_XML_BYTES + 1)
+        .read_to_string(&mut xml)
+        .map_err(|error| format!("Could not read CSDb webservice response: {error}"))?;
+    if xml.len() as u64 > MAX_XML_BYTES {
+        return Err("CSDb webservice response exceeds the 32 MiB limit".to_string());
+    }
+    if xml.contains("Making sure you're not a bot") {
+        return Err("CSDb blocked the webservice request".to_string());
+    }
+    Ok(xml)
+}
+
+fn sid_id_from_path(path: &str) -> Option<String> {
+    let (_, rest) = path.split_once("/sid/?id=")?;
+    let id: String = rest
+        .chars()
+        .take_while(|character| character.is_ascii_digit())
+        .collect();
+    (!id.is_empty()).then_some(id)
+}
+
+fn sid_id_from_href(href: &str) -> Option<String> {
+    let href = href.trim();
+    let path = href
+        .strip_prefix("https://csdb.dk")
+        .or_else(|| href.strip_prefix("http://csdb.dk"))
+        .unwrap_or(href);
+    sid_id_from_path(path)
+}
+
+fn hvsc_path_from_href(href: &str) -> Option<&str> {
+    let href = href.trim();
+    let path = href.split_once("://").map(|(_, rest)| rest).unwrap_or(href);
+    let path = match path.find('/') {
+        Some(index) => &path[index..],
+        None => path,
+    };
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    path.to_ascii_lowercase().ends_with(".sid").then_some(path)
+}
+
+fn normalize_hvsc_path(path: &str) -> String {
+    path.trim().trim_start_matches('/').to_ascii_lowercase()
+}
+
+/// Reads the SID id from a search result list when CSDb did not redirect.
+fn parse_search_result_id(html: &str, sid_path: &str) -> Option<String> {
+    let doc = Html::parse_document(html);
+    let item_selector = Selector::parse("li").ok()?;
+    let link_selector = Selector::parse("a").ok()?;
+    let wanted = normalize_hvsc_path(sid_path);
+
+    for item in doc.select(&item_selector) {
+        let mut sid_id = None;
+        let mut matches_path = false;
+        for link in item.select(&link_selector) {
+            let Some(href) = link.value().attr("href") else {
+                continue;
+            };
+            if let Some(id) = sid_id_from_href(href) {
+                sid_id.get_or_insert(id);
+            }
+            if let Some(path) = hvsc_path_from_href(href)
+                && normalize_hvsc_path(path) == wanted
+            {
+                matches_path = true;
+            }
+        }
+        if matches_path {
+            return sid_id;
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, Default)]
+struct XmlAuthor {
+    path: String,
+    name: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct XmlRelease {
+    id: String,
+    name: String,
+    kind: String,
+    year: String,
+    screenshot: String,
+    author: Option<XmlAuthor>,
+}
+
+impl XmlRelease {
+    fn into_sid_release(self) -> Option<SidRelease> {
+        let id = self.id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        let author = self.author.unwrap_or_default();
+        Some(SidRelease {
+            release_path: format!("/release/?id={id}"),
+            release: self.name.trim().to_string(),
+            author_path: author.path,
+            author: author.name,
+            info: release_info(&self.year, &self.kind),
+        })
+    }
+}
+
+fn release_info(year: &str, kind: &str) -> String {
+    let kind = kind.trim();
+    let kind = kind.strip_prefix("C64 ").unwrap_or(kind);
+    let year = year.trim();
+    match (year.is_empty(), kind.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => year.to_string(),
+        (true, false) => kind.to_string(),
+        (false, false) => format!("{year} {kind}"),
+    }
+}
+
+#[derive(Debug, Default)]
+struct ParsedSid {
+    releases: Vec<XmlRelease>,
+}
+
+fn path_ends_with(path: &[Vec<u8>], suffix: &[&str]) -> bool {
+    path.len() >= suffix.len()
+        && path[path.len() - suffix.len()..]
+            .iter()
+            .zip(suffix)
+            .all(|(part, expected)| part.as_slice() == expected.as_bytes())
+}
+
+/// Parses the SID webservice XML into its release list.
+fn parse_sid_xml(xml: &str) -> Result<ParsedSid, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut path: Vec<Vec<u8>> = Vec::new();
+    let mut releases = Vec::new();
+    let mut current: Option<XmlRelease> = None;
+    let mut author_depth: Option<usize> = None;
+    let mut author_is_handle = false;
+
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(element)) => {
+                path.push(element.name().as_ref().to_vec());
+                if path_ends_with(&path, &["UsedIn", "Release"]) {
+                    current = Some(XmlRelease::default());
+                    author_depth = None;
+                    author_is_handle = false;
+                } else if path_ends_with(&path, &["UsedIn", "Release", "ReleasedBy", "Group"])
+                    || path_ends_with(&path, &["UsedIn", "Release", "ReleasedBy", "Handle"])
+                {
+                    if let Some(release) = current.as_mut()
+                        && release.author.is_none()
+                    {
+                        release.author = Some(XmlAuthor::default());
+                        author_depth = Some(path.len());
+                        author_is_handle =
+                            path.last().is_some_and(|name| name.as_slice() == b"Handle");
+                    }
+                }
+            }
+            Ok(Event::End(_)) => {
+                if path_ends_with(&path, &["UsedIn", "Release"]) {
+                    if let Some(release) = current.take() {
+                        releases.push(release);
+                    }
+                    author_depth = None;
+                } else if author_depth == Some(path.len())
+                    && (path_ends_with(&path, &["ReleasedBy", "Group"])
+                        || path_ends_with(&path, &["ReleasedBy", "Handle"]))
+                {
+                    author_depth = None;
+                    author_is_handle = false;
+                }
+                path.pop();
+            }
+            Ok(Event::Text(text)) => {
+                let decoded = text
+                    .decode()
+                    .map_err(|error| format!("Could not decode CSDb XML: {error}"))?;
+                let unescaped = match quick_xml::escape::unescape(&decoded) {
+                    Ok(value) => value,
+                    Err(_) => decoded,
+                };
+                let value = unescaped.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                let Some(release) = current.as_mut() else {
+                    continue;
+                };
+                if path_ends_with(&path, &["UsedIn", "Release", "ID"]) {
+                    release.id = value.to_string();
+                } else if path_ends_with(&path, &["UsedIn", "Release", "Name"]) {
+                    release.name = value.to_string();
+                } else if path_ends_with(&path, &["UsedIn", "Release", "Type"]) {
+                    release.kind = value.to_string();
+                } else if path_ends_with(&path, &["UsedIn", "Release", "ReleaseYear"]) {
+                    release.year = value.to_string();
+                } else if path_ends_with(&path, &["UsedIn", "Release", "ScreenShot"]) {
+                    release.screenshot = value.to_string();
+                } else if let Some(author) = release.author.as_mut()
+                    && author_depth.is_some_and(|depth| path.len() == depth + 1)
+                {
+                    let tag = path.last().map(Vec::as_slice).unwrap_or_default();
+                    if author_is_handle {
+                        if tag == b"ID" {
+                            author.path = format!("/scener/?id={value}");
+                        } else if tag == b"Handle" {
+                            author.name = value.to_string();
+                        }
+                    } else if tag == b"ID" {
+                        author.path = format!("/group/?id={value}");
+                    } else if tag == b"Name" {
+                        author.name = value.to_string();
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!("Could not parse CSDb webservice XML: {error}"));
+            }
+        }
+    }
+
+    fill_author_names(&mut releases);
+    Ok(ParsedSid { releases })
+}
+
+/// CSDb's webservice expands an author once and uses a short `<Group><ID>…`
+/// or `<Handle><ID>…` reference for later releases by the same author.
+fn fill_author_names(releases: &mut [XmlRelease]) {
+    let mut group_names = HashMap::new();
+    let mut scener_names = HashMap::new();
+    for release in releases.iter() {
+        let Some(author) = release.author.as_ref() else {
+            continue;
+        };
+        if author.name.is_empty() {
+            continue;
+        }
+        if let Some(id) = author.path.strip_prefix("/group/?id=") {
+            group_names.insert(id.to_string(), author.name.clone());
+        } else if let Some(id) = author.path.strip_prefix("/scener/?id=") {
+            scener_names.insert(id.to_string(), author.name.clone());
+        }
+    }
+    for release in releases.iter_mut() {
+        let Some(author) = release.author.as_mut() else {
+            continue;
+        };
+        if !author.name.is_empty() {
+            continue;
+        }
+        if let Some(id) = author.path.strip_prefix("/group/?id=") {
+            if let Some(name) = group_names.get(id) {
+                author.name = name.clone();
+            }
+        } else if let Some(id) = author.path.strip_prefix("/scener/?id=")
+            && let Some(name) = scener_names.get(id)
+        {
+            author.name = name.clone();
+        }
+    }
+}
+
 fn read_cached_artwork(path: &PathBuf) -> Option<image::RgbaImage> {
     fs::read(path)
         .ok()
         .and_then(|bytes| decode_artwork(&bytes).ok())
-}
-
-fn parse_og_image(html: &str) -> Option<String> {
-    let doc = Html::parse_document(html);
-    let selector = Selector::parse(r#"meta[property="og:image"]"#).ok()?;
-    let image_url = doc
-        .select(&selector)
-        .find_map(|tag| tag.value().attr("content"))?
-        .trim();
-    let is_csdb_url = [
-        "https://csdb.dk/",
-        "https://www.csdb.dk/",
-        "http://csdb.dk/",
-        "http://www.csdb.dk/",
-    ]
-    .iter()
-    .any(|prefix| image_url.starts_with(prefix));
-    is_csdb_url.then(|| image_url.to_string())
 }
 
 fn artwork_extension(image_url: &str) -> Option<&'static str> {
@@ -263,119 +591,40 @@ fn encode_search_value(value: &str) -> String {
     encoded
 }
 
-/// Finds the first table after the "Releases which use this SID" heading.
-fn find_releases_table(doc: &Html) -> Option<ElementRef<'_>> {
-    let mut found_heading = false;
-    for node in doc.root_element().descendants() {
-        match node.value() {
-            Node::Text(text) if text.contains("Releases which use this SID") => {
-                found_heading = true;
-            }
-            Node::Element(element) if found_heading && element.name() == "table" => {
-                return ElementRef::wrap(node);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Normalizes a CSDb href to the `/release/?id=…` style used in the result.
-fn csdb_suffix(href: &str) -> Option<String> {
-    let href = href.trim();
-    let path = href
-        .strip_prefix("https://csdb.dk")
-        .or_else(|| href.strip_prefix("http://csdb.dk"))
-        .unwrap_or(href);
-    let path = path.split('#').next().unwrap_or(path).to_string();
-    if path.starts_with("/release/?id=")
-        || path.starts_with("/group/?id=")
-        || path.starts_with("/scener/?id=")
-    {
-        Some(path)
-    } else {
-        None
-    }
-}
-
-fn text_of(element: &ElementRef<'_>) -> String {
-    element.text().collect::<String>().trim().to_string()
-}
-
-/// Parses the release table from a CSDb SID page.
-fn parse_releases(html: &str) -> Result<Vec<SidRelease>, String> {
-    let doc = Html::parse_document(html);
-    let table = find_releases_table(&doc)
-        .ok_or_else(|| "'Releases which use this SID' table was not found".to_string())?;
-    let tr_selector = Selector::parse("tr").expect("valid tr selector");
-    let td_selector = Selector::parse("td").expect("valid td selector");
-    let a_selector = Selector::parse("a").expect("valid a selector");
-
-    let mut rows = Vec::new();
-    for tr in table.select(&tr_selector) {
-        let cells: Vec<ElementRef<'_>> = tr.select(&td_selector).collect();
-        let Some(first) = cells.first() else {
-            continue;
-        };
-
-        let mut release = None;
-        let mut author = None;
-        for anchor in first.select(&a_selector) {
-            let Some(href) = anchor.value().attr("href") else {
-                continue;
-            };
-            let Some(path) = csdb_suffix(href) else {
-                continue;
-            };
-            if release.is_none() && path.starts_with("/release/?id=") {
-                release = Some((anchor, path.clone()));
-            }
-            if author.is_none()
-                && (path.starts_with("/group/?id=") || path.starts_with("/scener/?id="))
-            {
-                author = Some((anchor, path));
-            }
-        }
-        let (Some((release_link, release_path)), Some((author_link, author_path))) =
-            (release, author)
-        else {
-            continue;
-        };
-
-        rows.push(SidRelease {
-            release_path,
-            release: text_of(&release_link),
-            author_path,
-            author: text_of(&author_link),
-            info: cells.get(2).map(text_of).unwrap_or_default(),
-        });
-    }
-    Ok(rows)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_group_and_scener_rows_in_table_order() {
-        let html = r#"
-            <b>Releases which use this SID :</b><br>
-            <table>
-              <tr>
-                <td><a href="/release/download.php?id=1">DL</a><a href="/release/?id=265267">Ascraeus Crack Intro</a> by <a href="/group/?id=210"><font color="blue">Ascraeus</font></a></td>
-                <td>&nbsp;...&nbsp;</td>
-                <td><font size="1">2026 Intro</font></td>
-              </tr>
-              <tr>
-                <td><a href="/release/?id=227290">Robocop 3 Preview</a> by <a href="/scener/?id=1206">PDB</a></td>
-                <td>&nbsp;...&nbsp;</td>
-                <td>1992 Music</td>
-              </tr>
-            </table>
-        "#;
+    fn parses_group_and_scener_rows_from_webservice_xml() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <CSDbData><SID><ID>28199</ID><HVSCPath>/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid</HVSCPath>
+            <UsedIn>
+              <Release>
+                <ID>265267</ID>
+                <Name>Ascraeus Crack Intro</Name>
+                <Type>C64 Intro</Type>
+                <ReleaseYear>2026</ReleaseYear>
+                <ReleasedAt><Event><ID>367</ID><Name>Some Party</Name></Event></ReleasedAt>
+                <ScreenShot>https://csdb.dk/gfx/releases/265000/265267.png</ScreenShot>
+                <ReleasedBy><Group><ID>210</ID><Name>Ascraeus</Name></Group></ReleasedBy>
+              </Release>
+              <Release>
+                <ID>227290</ID>
+                <Name>Robocop 3 Preview</Name>
+                <Type>C64 Music</Type>
+                <ReleaseYear>1992</ReleaseYear>
+                <ScreenShot>https://csdb.dk/gfx/releases/227000/227290.png</ScreenShot>
+                <ReleasedBy><Handle><ID>1206</ID><Handle>PDB</Handle><Scener><ID>1194</ID></Scener></Handle></ReleasedBy>
+              </Release>
+            </UsedIn></SID></CSDbData>"#;
 
-        let rows = parse_releases(html).unwrap();
+        let rows: Vec<SidRelease> = parse_sid_xml(xml)
+            .unwrap()
+            .releases
+            .into_iter()
+            .filter_map(XmlRelease::into_sid_release)
+            .collect();
         assert_eq!(
             rows,
             vec![
@@ -398,9 +647,72 @@ mod tests {
     }
 
     #[test]
-    fn missing_table_is_reported() {
-        let error = parse_releases("<p>no table here</p>").unwrap_err();
-        assert!(error.contains("Releases which use this SID"));
+    fn short_author_references_reuse_the_full_name() {
+        let xml = r#"<CSDbData><SID><UsedIn>
+            <Release><ID>1</ID><Name>First</Name>
+                <ReleasedBy><Group><ID>210</ID><Name>Ascraeus</Name></Group></ReleasedBy>
+            </Release>
+            <Release><ID>2</ID><Name>Second</Name>
+                <ReleasedBy><Group><ID>210</ID></Group></ReleasedBy>
+            </Release>
+            <Release><ID>3</ID><Name>Third</Name>
+                <ReleasedBy><Handle><ID>1206</ID><Handle>PDB</Handle></Handle></ReleasedBy>
+            </Release>
+            <Release><ID>4</ID><Name>Fourth</Name>
+                <ReleasedBy><Handle><ID>1206</ID></Handle></ReleasedBy>
+            </Release>
+        </UsedIn></SID></CSDbData>"#;
+        let rows: Vec<SidRelease> = parse_sid_xml(xml)
+            .unwrap()
+            .releases
+            .into_iter()
+            .filter_map(XmlRelease::into_sid_release)
+            .collect();
+        assert_eq!(rows[1].author, "Ascraeus");
+        assert_eq!(rows[1].author_path, "/group/?id=210");
+        assert_eq!(rows[3].author, "PDB");
+        assert_eq!(rows[3].author_path, "/scener/?id=1206");
+    }
+
+    #[test]
+    fn reads_screenshots_without_release_details() {
+        let xml = r#"<CSDbData><SID><UsedIn>
+            <Release><ID>1</ID><Name>One</Name><ScreenShot>https://csdb.dk/gfx/releases/1/1.png</ScreenShot></Release>
+            <Release><ID>2</ID><Name>Two</Name><ScreenShot>https://csdb.dk/gfx/releases/2/2.gif</ScreenShot></Release>
+        </UsedIn></SID></CSDbData>"#;
+        let parsed = parse_sid_xml(xml).unwrap();
+        assert_eq!(parsed.releases.len(), 2);
+        assert_eq!(
+            parsed.releases[1].screenshot,
+            "https://csdb.dk/gfx/releases/2/2.gif"
+        );
+    }
+
+    #[test]
+    fn extracts_sid_id_from_search_redirect() {
+        assert_eq!(
+            sid_id_from_path("https://csdb.dk/sid/?id=28199"),
+            Some("28199".to_string())
+        );
+        assert_eq!(sid_id_from_path("/login.php"), None);
+    }
+
+    #[test]
+    fn reads_sid_id_from_search_results_by_hvsc_path() {
+        let html = r#"
+            <ol>
+              <li> <a href="https://hvsc.perff.dk/MUSICIANS/T/Tel_Jeroen/RoboCop_3.sid">Play</a><a href="/sid/?id=28199">RoboCop 3</a></li>
+              <li> <a href="https://hvsc.perff.dk/MUSICIANS/P/Patfield_Kent/Robocop_3.sid">Play</a><a href="/sid/?id=58601">Robocop 3</a></li>
+            </ol>
+        "#;
+        assert_eq!(
+            parse_search_result_id(html, "/MUSICIANS/P/Patfield_Kent/Robocop_3.sid"),
+            Some("58601".to_string())
+        );
+        assert_eq!(
+            parse_search_result_id(html, "/MUSICIANS/Unknown/Nope.sid"),
+            None
+        );
     }
 
     #[test]
@@ -412,28 +724,6 @@ mod tests {
         assert_eq!(
             url_for("/scener/?id=1206"),
             "https://csdb.dk/scener/?id=1206"
-        );
-    }
-
-    #[test]
-    fn parses_supported_csdb_open_graph_images() {
-        assert_eq!(
-            parse_og_image(
-                r#"<meta property="og:image" content="https://csdb.dk/gfx/releases/11000/11066.png" />"#
-            ),
-            Some("https://csdb.dk/gfx/releases/11000/11066.png".to_string())
-        );
-        assert_eq!(
-            parse_og_image(
-                r#"<meta property="og:image" content="https://csdb.dk/gfx/releases/11000/11066.gif" />"#
-            ),
-            Some("https://csdb.dk/gfx/releases/11000/11066.gif".to_string())
-        );
-        assert_eq!(
-            parse_og_image(
-                r#"<meta property="og:image" content="https://example.com/image.png" />"#
-            ),
-            None
         );
     }
 

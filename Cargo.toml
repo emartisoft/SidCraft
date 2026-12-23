@@ -22,8 +22,10 @@ interprocess = "2.4"
 # GitHub release checks and in-app update downloads.
 serde_json = "1"
 sha2 = "0.10"
-# Parsing CSDb's "Releases which use this SID" table.
+# Parsing CSDb's search results when resolving an HVSC path.
 scraper = "0.29"
+# Parses CSDb webservice XML responses.
+quick-xml = "0.41"
 # Decodes CSDb release artwork for the Now Playing panel.
 image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg"] }
 # Random playlist generation from the loaded HVSC index.
