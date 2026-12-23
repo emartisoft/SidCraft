@@ -1203,6 +1203,14 @@ impl SidcraftApp {
                 .font(theme::semibold(13.5))
                 .color(t.text_faint),
             |ui| {
+                if ui
+                    .add(egui::Button::new("Manual").selected(self.view == View::Manual))
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.view = View::Manual;
+                }
+                ui.separator();
                 let busy = self.update_busy();
                 let has_result = matches!(
                     self.update_phase,
@@ -1416,18 +1424,6 @@ impl SidcraftApp {
                         .clicked()
                         {
                             self.view = View::Settings;
-                        }
-                        if tool_row(
-                            ui,
-                            &t,
-                            "book",
-                            "Manual",
-                            "SidCraft user guide",
-                            self.view == View::Manual,
-                        )
-                        .clicked()
-                        {
-                            self.view = View::Manual;
                         }
                     });
             });
