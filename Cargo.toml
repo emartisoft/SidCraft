@@ -25,7 +25,7 @@ sha2 = "0.10"
 # Parsing CSDb's "Releases which use this SID" table.
 scraper = "0.29"
 # Decodes CSDb release artwork for the Now Playing panel.
-image = { version = "0.25", default-features = false, features = ["png", "gif"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg"] }
 # Random playlist generation from the loaded HVSC index.
 rand = "0.9"
 # Native window handle used for OS-level mini-player opacity.

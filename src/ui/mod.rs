@@ -535,10 +535,6 @@ impl eframe::App for SidcraftApp {
             .is_some_and(|started| started.elapsed() < ARTWORK_REVEAL_INTERVAL * 12)
         {
             ctx.request_repaint_after(ARTWORK_REVEAL_INTERVAL);
-        } else if self.sleep_timer_deadline.is_some() {
-            // Refresh the timer text once per second without slowing the
-            // real-time playback/visualisation repaint path.
-            ctx.request_repaint_after(Duration::from_secs(1));
         } else if self.dj_announce_anim.is_animating()
             || (self.cached_stil_marquee_text.is_some()
                 && self.view == View::Player
@@ -546,6 +542,17 @@ impl eframe::App for SidcraftApp {
         {
             // Keep the erase/type effect and visible STIL marquee smooth even while paused.
             ctx.request_repaint_after(Duration::from_millis(25));
+        } else if self.view == View::Player
+            && !self.mini_mode
+            && self.player_bg_enabled
+            && self.player_bg_opacity > 0.0
+        {
+            // ~30 FPS for the continuous animated player background.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.sleep_timer_deadline.is_some() {
+            // Refresh the timer text once per second without slowing the
+            // real-time playback/visualisation repaint path.
+            ctx.request_repaint_after(Duration::from_secs(1));
         } else if self.hvsc_loading
             || self
                 .csdb_releases
@@ -1934,7 +1941,26 @@ impl SidcraftApp {
             .frame(egui::Frame::NONE.fill(t.pasteboard))
             .show(ctx, |ui| match view {
                 View::Home => self.home_view(ui),
-                View::Player => self.player_view(ui),
+                View::Player => {
+                    let opacity = self.player_bg_opacity.clamp(0.05, 0.25);
+                    if self.player_bg_enabled {
+                        if let Some(tex) = player_bg_texture(ui.ctx(), self.player_bg_image) {
+                            let panel_rect = ui.max_rect();
+                            let uv = self.player_bg_anim.next_uv(
+                                panel_rect.size(),
+                                tex.size_vec2(),
+                                Instant::now(),
+                            );
+                            ui.painter().image(
+                                tex.id(),
+                                panel_rect,
+                                uv,
+                                Color32::WHITE.gamma_multiply(opacity),
+                            );
+                        }
+                    }
+                    self.player_view(ui);
+                }
                 View::Playlist => self.playlist_view(ui),
                 View::History => self.history_view(ui),
                 View::Hvsc => self.hvsc_view(ui),
@@ -5039,6 +5065,57 @@ impl SidcraftApp {
                                     .font(theme::regular(11.5))
                                     .color(t.text_faint),
                             );
+                            ui.add_space(14.0);
+                            ui.checkbox(
+                                &mut self.player_bg_enabled,
+                                "Animated player background",
+                            );
+                            ui.label(
+                                RichText::new("Shows an animated cropped view of the background image behind the player card.")
+                                    .font(theme::regular(11.5))
+                                    .color(t.text_faint),
+                            );
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Player background image")
+                                    .font(theme::medium(12.5))
+                                    .color(t.text),
+                            );
+                            let bg_labels = [
+                                crate::PlayerBgImage::C64.label(),
+                                crate::PlayerBgImage::Mos6581.label(),
+                                crate::PlayerBgImage::Mos8580.label(),
+                            ];
+                            let bg_current = crate::PlayerBgImage::ALL
+                                .iter()
+                                .position(|&item| item == self.player_bg_image)
+                                .unwrap_or(0);
+                            if let Some(choice) = segmented(ui, &t, bg_current, &bg_labels) {
+                                if let Some(&selected) = crate::PlayerBgImage::ALL.get(choice) {
+                                    self.player_bg_image = selected;
+                                }
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("Player background opacity")
+                                    .font(theme::medium(12.5))
+                                    .color(t.text),
+                            );
+                            let mut player_bg_opacity = self.player_bg_opacity.clamp(0.05, 0.25);
+                            crate::theme::slider(
+                                ui,
+                                egui::Slider::new(&mut player_bg_opacity, 0.05..=0.25)
+                                    .text("")
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            if (player_bg_opacity - self.player_bg_opacity).abs() > 0.001 {
+                                self.player_bg_opacity = player_bg_opacity;
+                            }
+                            ui.label(
+                                RichText::new("Opacity of the animated background behind the player card.")
+                                    .font(theme::regular(11.5))
+                                    .color(t.text_faint),
+                            );
                         });
 
                         #[cfg(target_os = "linux")]
@@ -5830,6 +5907,36 @@ fn qr_texture_for_url(
 
 const MARKING_6581_PNG: &[u8] = include_bytes!("../../marking/6581.png");
 const MARKING_8580_PNG: &[u8] = include_bytes!("../../marking/8580.png");
+const PLAYER_BG_C64_JPG: &[u8] = include_bytes!("../../background/bg_c64.jpg");
+const PLAYER_BG_6581_JPG: &[u8] = include_bytes!("../../background/bg_6581.jpg");
+const PLAYER_BG_8580_JPG: &[u8] = include_bytes!("../../background/bg_8580.jpg");
+
+fn player_bg_bytes(choice: crate::PlayerBgImage) -> (&'static str, &'static [u8]) {
+    match choice {
+        crate::PlayerBgImage::C64 => ("sidcraft-player-bg-c64", PLAYER_BG_C64_JPG),
+        crate::PlayerBgImage::Mos6581 => ("sidcraft-player-bg-6581", PLAYER_BG_6581_JPG),
+        crate::PlayerBgImage::Mos8580 => ("sidcraft-player-bg-8580", PLAYER_BG_8580_JPG),
+    }
+}
+
+fn player_bg_texture(ctx: &egui::Context, choice: crate::PlayerBgImage) -> Option<egui::TextureHandle> {
+    let (id_name, bytes) = player_bg_bytes(choice);
+    let id = egui::Id::new(id_name);
+    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(tex);
+    }
+    let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+        .ok()?
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        img.as_raw(),
+    );
+    let tex = ctx.load_texture(id_name, color_image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
 
 fn chip_marking_texture(ctx: &egui::Context, is_8580: bool) -> Option<egui::TextureHandle> {
     let (id_name, bytes) = if is_8580 {
@@ -5905,5 +6012,29 @@ mod tests {
         let img_8580 = eframe::icon_data::from_png_bytes(MARKING_8580_PNG).unwrap();
         assert!(img_6581.width > 0 && img_6581.height > 0);
         assert!(img_8580.width > 0 && img_8580.height > 0);
+    }
+
+    #[test]
+    fn embedded_player_bg_decodes_as_jpeg() {
+        for choice in crate::PlayerBgImage::ALL {
+            let (name, bytes) = player_bg_bytes(choice);
+            let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
+                .unwrap_or_else(|e| panic!("{name} should decode as JPEG: {e}"));
+            assert!(img.width() > 0 && img.height() > 0);
+        }
+    }
+
+    #[test]
+    fn player_bg_animation_stays_within_uv_bounds() {
+        let mut anim = crate::PlayerBgAnimation::default();
+        let panel = egui::vec2(800.0, 600.0);
+        let tex = egui::vec2(3145.0, 1024.0);
+        let start = Instant::now();
+        for step in 0..300 {
+            let uv = anim.next_uv(panel, tex, start + Duration::from_millis(step * 33));
+            assert!(uv.min.x >= 0.0 && uv.min.y >= 0.0);
+            assert!(uv.max.x <= 1.0 && uv.max.y <= 1.0);
+            assert!(uv.width() > 0.0 && uv.height() > 0.0);
+        }
     }
 }

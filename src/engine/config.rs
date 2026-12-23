@@ -45,6 +45,18 @@ const fn default_marking_opacity() -> f32 {
     0.05
 }
 
+const fn default_player_bg_enabled() -> bool {
+    true
+}
+
+const fn default_player_bg_opacity() -> f32 {
+    0.10
+}
+
+fn default_player_bg_image() -> String {
+    "c64".to_string()
+}
+
 const fn default_volume() -> f32 {
     1.0
 }
@@ -184,6 +196,15 @@ pub struct Config {
     /// Background opacity for SID chip markings (0.0 - 1.0).
     #[serde(default = "default_marking_opacity")]
     pub marking_opacity: f32,
+    /// Whether the animated background behind the player card is enabled.
+    #[serde(default = "default_player_bg_enabled")]
+    pub player_bg_enabled: bool,
+    /// Opacity of the animated player background (0.05 - 0.25).
+    #[serde(default = "default_player_bg_opacity")]
+    pub player_bg_opacity: f32,
+    /// Selected animated player background image (`c64`, `6581` or `8580`).
+    #[serde(default = "default_player_bg_image")]
+    pub player_bg_image: String,
     /// Whether the LAN audio stream HTTP server is enabled.
     #[serde(default)]
     pub stream_enabled: bool,
@@ -270,6 +291,9 @@ impl Default for Config {
             mini_opacity: default_mini_opacity(),
             artwork_opacity: default_artwork_opacity(),
             marking_opacity: default_marking_opacity(),
+            player_bg_enabled: default_player_bg_enabled(),
+            player_bg_opacity: default_player_bg_opacity(),
+            player_bg_image: default_player_bg_image(),
             stream_enabled: false,
             remote_control_enabled: false,
             mini_show_visualizer: true,
@@ -459,11 +483,17 @@ mod tests {
         assert!(!config.remote_control_enabled);
         assert!((config.artwork_opacity - 0.1).abs() < f32::EPSILON);
         assert!((config.marking_opacity - 0.05).abs() < f32::EPSILON);
+        assert!(config.player_bg_enabled);
+        assert!((config.player_bg_opacity - 0.10).abs() < f32::EPSILON);
+        assert_eq!(config.player_bg_image, "c64");
 
         config.stream_enabled = true;
         config.remote_control_enabled = true;
         config.artwork_opacity = 0.35;
         config.marking_opacity = 0.25;
+        config.player_bg_enabled = false;
+        config.player_bg_opacity = 0.15;
+        config.player_bg_image = "8580".to_string();
 
         let saved = toml::to_string(&config).unwrap();
         let loaded: Config = toml::from_str(&saved).unwrap();
@@ -471,5 +501,8 @@ mod tests {
         assert!(loaded.remote_control_enabled);
         assert!((loaded.artwork_opacity - 0.35).abs() < 1e-6);
         assert!((loaded.marking_opacity - 0.25).abs() < 1e-6);
+        assert!(!loaded.player_bg_enabled);
+        assert!((loaded.player_bg_opacity - 0.15).abs() < 1e-6);
+        assert_eq!(loaded.player_bg_image, "8580");
     }
 }

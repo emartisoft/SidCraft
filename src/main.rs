@@ -432,6 +432,127 @@ pub struct DjAnnounceAnimation {
     started_at: Option<Instant>,
 }
 
+/// Selectable animated background image for the player panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlayerBgImage {
+    #[default]
+    C64,
+    Mos6581,
+    Mos8580,
+}
+
+impl PlayerBgImage {
+    pub const ALL: [Self; 3] = [Self::C64, Self::Mos6581, Self::Mos8580];
+
+    pub fn from_config(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "6581" => Self::Mos6581,
+            "8580" => Self::Mos8580,
+            _ => Self::C64,
+        }
+    }
+
+    pub const fn as_config_str(self) -> &'static str {
+        match self {
+            Self::C64 => "c64",
+            Self::Mos6581 => "6581",
+            Self::Mos8580 => "8580",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::C64 => "C64",
+            Self::Mos6581 => "6581",
+            Self::Mos8580 => "8580",
+        }
+    }
+}
+
+/// Bouncing-ball crop animation for the player panel background.
+///
+/// Moves a viewport rectangle across the source texture at 30 degrees and
+/// reflects off the image boundaries so the motion continues indefinitely.
+pub struct PlayerBgAnimation {
+    pos: egui::Vec2,
+    vel: egui::Vec2,
+    last_tick: Option<Instant>,
+}
+
+impl Default for PlayerBgAnimation {
+    fn default() -> Self {
+        const SPEED_PX_PER_SEC: f32 = 42.0;
+        let angle = std::f32::consts::FRAC_PI_6; // 30 degrees
+        Self {
+            pos: egui::Vec2::ZERO,
+            vel: egui::vec2(SPEED_PX_PER_SEC * angle.cos(), SPEED_PX_PER_SEC * angle.sin()),
+            last_tick: None,
+        }
+    }
+}
+
+impl PlayerBgAnimation {
+    fn reflect_axis(pos: &mut f32, vel: &mut f32, max: f32) {
+        if max <= 0.0 {
+            *pos = 0.0;
+            return;
+        }
+        // Reflect at most a couple times even after a stall; dt is already capped.
+        for _ in 0..4 {
+            if *pos < 0.0 {
+                *pos = -*pos;
+                *vel = vel.abs();
+            } else if *pos > max {
+                *pos = 2.0 * max - *pos;
+                *vel = -vel.abs();
+            } else {
+                break;
+            }
+        }
+        *pos = pos.clamp(0.0, max);
+    }
+
+    /// Advances the 30-degree bouncing crop window and returns normalised UV bounds.
+    pub fn next_uv(&mut self, panel_size: egui::Vec2, tex_size: egui::Vec2, now: Instant) -> egui::Rect {
+        if panel_size.x <= 0.0 || panel_size.y <= 0.0 || tex_size.x <= 0.0 || tex_size.y <= 0.0 {
+            return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        }
+
+        let aspect = panel_size.x / panel_size.y;
+        let mut ch = panel_size.y.min(tex_size.y * 0.65).max(1.0);
+        let mut cw = ch * aspect;
+        if cw > tex_size.x * 0.75 {
+            let scale = (tex_size.x * 0.75) / cw;
+            cw *= scale;
+            ch *= scale;
+        }
+        if ch > tex_size.y * 0.75 {
+            let scale = (tex_size.y * 0.75) / ch;
+            cw *= scale;
+            ch *= scale;
+        }
+
+        let max_x = (tex_size.x - cw).max(0.0);
+        let max_y = (tex_size.y - ch).max(0.0);
+
+        if let Some(last) = self.last_tick {
+            let dt = now.saturating_duration_since(last).as_secs_f32().min(0.1);
+            self.last_tick = Some(now);
+            self.pos += self.vel * dt;
+            Self::reflect_axis(&mut self.pos.x, &mut self.vel.x, max_x);
+            Self::reflect_axis(&mut self.pos.y, &mut self.vel.y, max_y);
+        } else {
+            self.pos = egui::vec2(max_x * 0.5, max_y * 0.5);
+            self.last_tick = Some(now);
+        }
+
+        egui::Rect::from_min_max(
+            egui::pos2(self.pos.x / tex_size.x, self.pos.y / tex_size.y),
+            egui::pos2((self.pos.x + cw) / tex_size.x, (self.pos.y + ch) / tex_size.y),
+        )
+    }
+}
+
 impl Default for DjAnnounceAnimation {
     fn default() -> Self {
         Self {
@@ -1203,6 +1324,14 @@ pub struct SidcraftApp {
     pub artwork_opacity: f32,
     /// Background opacity for SID chip markings (0.0 - 1.0).
     pub marking_opacity: f32,
+    /// Whether the animated background behind the player card is enabled.
+    pub player_bg_enabled: bool,
+    /// Opacity of the animated player background (0.05 - 0.25).
+    pub player_bg_opacity: f32,
+    /// Selected animated player background image.
+    pub player_bg_image: PlayerBgImage,
+    /// Bouncing-ball UV animation state for the player background.
+    pub player_bg_anim: PlayerBgAnimation,
     /// Open in mini mode on the first rendered frame, then clear the request.
     mini_start_pending: bool,
     /// Open directly in the mini player on every launch.
@@ -1826,6 +1955,10 @@ impl SidcraftApp {
             mini_opacity: config.mini_opacity.clamp(0.25, 1.0),
             artwork_opacity: config.artwork_opacity.clamp(0.0, 1.0),
             marking_opacity: config.marking_opacity.clamp(0.0, 1.0),
+            player_bg_enabled: config.player_bg_enabled,
+            player_bg_opacity: config.player_bg_opacity.clamp(0.05, 0.25),
+            player_bg_image: PlayerBgImage::from_config(&config.player_bg_image),
+            player_bg_anim: PlayerBgAnimation::default(),
             mini_start_pending: config.start_in_mini,
             start_in_mini: config.start_in_mini,
             mini_restore: None,
@@ -2148,6 +2281,9 @@ impl SidcraftApp {
             || (self.config.mini_opacity - self.mini_opacity).abs() > 0.001
             || (self.config.artwork_opacity - self.artwork_opacity).abs() > 0.001
             || (self.config.marking_opacity - self.marking_opacity).abs() > 0.001
+            || self.config.player_bg_enabled != self.player_bg_enabled
+            || (self.config.player_bg_opacity - self.player_bg_opacity).abs() > 0.001
+            || self.config.player_bg_image != self.player_bg_image.as_config_str()
             || self.config.start_in_mini != self.start_in_mini
         {
             self.config.theme = theme.to_string();
@@ -2160,6 +2296,9 @@ impl SidcraftApp {
             self.config.mini_opacity = self.mini_opacity;
             self.config.artwork_opacity = self.artwork_opacity;
             self.config.marking_opacity = self.marking_opacity;
+            self.config.player_bg_enabled = self.player_bg_enabled;
+            self.config.player_bg_opacity = self.player_bg_opacity.clamp(0.05, 0.25);
+            self.config.player_bg_image = self.player_bg_image.as_config_str().to_string();
             self.config.start_in_mini = self.start_in_mini;
             self.config.save();
         }
