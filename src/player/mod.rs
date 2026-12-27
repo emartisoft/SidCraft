@@ -7,7 +7,7 @@
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
@@ -89,6 +89,8 @@ pub struct PlayerHandle {
     pub voice_active: Arc<AtomicBool>,
     pub started_at: Instant,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
+    snapshot_version: Arc<AtomicU64>,
+    ws_clients: Arc<AtomicUsize>,
     pending_cmds: Arc<Mutex<VecDeque<PlayerCommand>>>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
 }
@@ -103,6 +105,8 @@ impl PlayerHandle {
         };
         let (state_tx, state_rx) = watch::channel(initial_state);
         let snapshot = Arc::new(Mutex::new(PlaybackSnapshot::default()));
+        let snapshot_version = Arc::new(AtomicU64::new(0));
+        let ws_clients = Arc::new(AtomicUsize::new(0));
         let pending_cmds = Arc::new(Mutex::new(VecDeque::new()));
         let egui_ctx = Arc::new(Mutex::new(None));
 
@@ -113,6 +117,8 @@ impl PlayerHandle {
             voice_active: Arc::clone(&voice_active),
             started_at: Instant::now(),
             snapshot: Arc::clone(&snapshot),
+            snapshot_version: Arc::clone(&snapshot_version),
+            ws_clients: Arc::clone(&ws_clients),
             pending_cmds: Arc::clone(&pending_cmds),
             egui_ctx: Arc::clone(&egui_ctx),
         };
@@ -123,11 +129,31 @@ impl PlayerHandle {
             listeners,
             voice_active,
             snapshot,
+            snapshot_version,
             pending_cmds,
             egui_ctx,
+            last_published_version: 0,
+            last_tracks_version: 0,
+            cached_tracks: Vec::new(),
+            cached_playlists: Vec::new(),
         };
 
         (handle, core)
+    }
+
+    /// Registers an active WebSocket control client.
+    pub fn add_ws_client(&self) {
+        self.ws_clients.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Unregisters a disconnected WebSocket control client.
+    pub fn remove_ws_client(&self) {
+        self.ws_clients.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// True while at least one WebSocket control client is connected.
+    pub fn has_ws_clients(&self) -> bool {
+        self.ws_clients.load(Ordering::Relaxed) > 0
     }
 
     /// Registers the `egui::Context` so remote commands immediately wake the UI.
@@ -141,14 +167,18 @@ impl PlayerHandle {
     pub fn update_snapshot(&self, next: PlaybackSnapshot) {
         if let Ok(mut guard) = self.snapshot.lock() {
             *guard = next;
+            self.snapshot_version.fetch_add(1, Ordering::Release);
         }
     }
 
     /// Updates the live playback snapshot in place, avoiding allocations when
-    /// track/playlist lists have not changed.
-    pub fn update_snapshot_with(&self, f: impl FnOnce(&mut PlaybackSnapshot)) {
+    /// track/playlist lists have not changed. The closure returns `true` if
+    /// track or playlist lists were modified.
+    pub fn update_snapshot_with(&self, f: impl FnOnce(&mut PlaybackSnapshot) -> bool) {
         if let Ok(mut guard) = self.snapshot.lock() {
-            f(&mut guard);
+            if f(&mut guard) {
+                self.snapshot_version.fetch_add(1, Ordering::Release);
+            }
         }
     }
 
@@ -174,8 +204,13 @@ pub struct PlayerCore {
     listeners: Arc<AtomicUsize>,
     voice_active: Arc<AtomicBool>,
     snapshot: Arc<Mutex<PlaybackSnapshot>>,
+    snapshot_version: Arc<AtomicU64>,
     pending_cmds: Arc<Mutex<VecDeque<PlayerCommand>>>,
     egui_ctx: Arc<Mutex<Option<egui::Context>>>,
+    last_published_version: u64,
+    last_tracks_version: u64,
+    cached_tracks: Vec<String>,
+    cached_playlists: Vec<String>,
 }
 
 impl PlayerCore {
@@ -190,7 +225,7 @@ impl PlayerCore {
                     match maybe_cmd {
                         Some(cmd) => {
                             self.enqueue_command(cmd);
-                            self.publish_state();
+                            self.publish_state(true);
                         }
                         None => {
                             // tracing::info!("Player command channel closed; stopping player loop");
@@ -199,7 +234,7 @@ impl PlayerCore {
                     }
                 }
                 _ = ticker.tick() => {
-                    self.publish_state();
+                    self.publish_state(false);
                 }
             }
         }
@@ -217,48 +252,87 @@ impl PlayerCore {
         }
     }
 
-    fn publish_state(&self) {
-        let snap = match self.snapshot.lock() {
-            Ok(g) => g.clone(),
-            Err(e) => {
-                // tracing::warn!("Playback snapshot mutex poisoned: {e}");
-                e.into_inner().clone()
+    fn publish_state(&mut self, force: bool) {
+        let version = self.snapshot_version.load(Ordering::Acquire);
+        // Skip periodic cloning/comparison entirely when no WebSocket client is connected
+        // and the snapshot metadata has not changed (the handle keeps 1 receiver).
+        let has_ws_clients = self.state_tx.receiver_count() > 1;
+        if !force && !has_ws_clients && version == self.last_published_version {
+            return;
+        }
+        self.last_published_version = version;
+
+        let tracks_dirty = version != self.last_tracks_version;
+        let (playing, track_title, track_author, track_index, playlist, song_elapsed, song_resumed_at, duration_secs, volume) = {
+            let guard = match self.snapshot.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if tracks_dirty {
+                self.cached_tracks.clone_from(&guard.tracks);
+                self.cached_playlists.clone_from(&guard.playlists);
+                self.last_tracks_version = version;
             }
+            (
+                guard.playing,
+                guard.track_title.clone(),
+                guard.track_author.clone(),
+                guard.track_index,
+                guard.playlist.clone(),
+                guard.song_elapsed,
+                guard.song_resumed_at,
+                guard.duration_secs,
+                guard.volume,
+            )
         };
 
-        let mut position_secs = snap.song_elapsed.as_secs_f32();
-        if snap.playing {
-            position_secs += snap.song_resumed_at.elapsed().as_secs_f32();
+        let mut position_secs = song_elapsed.as_secs_f32();
+        if playing {
+            position_secs += song_resumed_at.elapsed().as_secs_f32();
         }
-        if snap.duration_secs > 0.0 {
-            position_secs = position_secs.min(snap.duration_secs);
+        if duration_secs > 0.0 {
+            position_secs = position_secs.min(duration_secs);
         }
         // Quantize to 0.1s so tiny sub-millisecond jitter doesn't trigger
         // redundant watch updates when paused.
         let position_secs = (position_secs * 10.0).round() / 10.0;
-
-        let next = PlayerState {
-            playing: snap.playing,
-            track_title: snap.track_title,
-            track_author: snap.track_author,
-            track_index: snap.track_index,
-            playlist: snap.playlist,
-            position_secs,
-            duration_secs: snap.duration_secs,
-            volume: snap.volume,
-            voice_active: self.voice_active.load(Ordering::Relaxed),
-            listeners: self.listeners.load(Ordering::Relaxed),
-            tracks: snap.tracks,
-            playlists: snap.playlists,
-        };
+        let voice_active = self.voice_active.load(Ordering::Relaxed);
+        let listeners = self.listeners.load(Ordering::Relaxed);
 
         self.state_tx.send_if_modified(|current| {
-            if *current == next {
-                false
-            } else {
-                *current = next;
-                true
+            let modified = tracks_dirty
+                || current.playing != playing
+                || current.track_title != track_title
+                || current.track_author != track_author
+                || current.track_index != track_index
+                || current.playlist != playlist
+                || current.position_secs != position_secs
+                || current.duration_secs != duration_secs
+                || current.volume != volume
+                || current.voice_active != voice_active
+                || current.listeners != listeners
+                || current.tracks != self.cached_tracks
+                || current.playlists != self.cached_playlists;
+            if !modified {
+                return false;
             }
+            current.playing = playing;
+            current.track_title = track_title;
+            current.track_author = track_author;
+            current.track_index = track_index;
+            current.playlist = playlist;
+            current.position_secs = position_secs;
+            current.duration_secs = duration_secs;
+            current.volume = volume;
+            current.voice_active = voice_active;
+            current.listeners = listeners;
+            if tracks_dirty || current.tracks != self.cached_tracks {
+                current.tracks.clone_from(&self.cached_tracks);
+            }
+            if tracks_dirty || current.playlists != self.cached_playlists {
+                current.playlists.clone_from(&self.cached_playlists);
+            }
+            true
         });
     }
 }

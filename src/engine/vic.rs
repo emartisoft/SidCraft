@@ -95,8 +95,32 @@ impl Vic {
     /// Current raster scanline (0..=lines_per_frame - 1).
     #[inline]
     pub fn current_line(&self) -> u16 {
-        ((u64::from(self.cycle_in_frame) * u64::from(self.lines_per_frame))
-            / u64::from(self.cycles_per_frame)) as u16
+        ((self.cycle_in_frame * u32::from(self.lines_per_frame)) / self.cycles_per_frame) as u16
+    }
+
+    /// Cycles until an enabled raster IRQ next matches `raster_compare`.
+    /// Returns `u64::MAX` when raster IRQs are masked or unreachable.
+    #[inline]
+    pub fn cycles_until_raster_irq(&self) -> u64 {
+        if self.irq_mask & 0x01 == 0 || self.raster_compare >= self.lines_per_frame {
+            return u64::MAX;
+        }
+        if self.irq_line() {
+            return 1;
+        }
+        let cur_line = self.current_line();
+        let lines = u64::from(self.lines_per_frame);
+        let cpf = u64::from(self.cycles_per_frame);
+        let cur = u64::from(self.cycle_in_frame);
+        if self.raster_compare == 0 {
+            return if cur + 1 < cpf { cpf - cur - 1 } else { 1 };
+        }
+        let target_cycle = (u64::from(self.raster_compare) * cpf).div_ceil(lines);
+        if cur_line < self.raster_compare {
+            target_cycle.saturating_sub(cur).max(1)
+        } else {
+            (cpf - cur + target_cycle).max(1)
+        }
     }
 
     /// True when an enabled interrupt source (raster IRQ) is pending.

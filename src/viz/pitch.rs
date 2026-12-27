@@ -220,20 +220,25 @@ impl Default for PitchView {
 /// semitones and forced to at least a 12-semitone span.
 fn visible_range(tracker: &PitchTracker, show: &[bool; MAX_VOICES], start: usize) -> (f64, f64) {
     let voices = tracker.voice_count();
-    let mut mn = f64::MAX;
-    let mut mx = f64::MIN;
+    let mut min_freq = u16::MAX;
+    let mut max_freq = 0u16;
     for frame in tracker.frames.iter().skip(start) {
         for (v, sample) in frame[..voices].iter().enumerate() {
             if show[v] && sample.has_pitch() {
-                let m = tracker.midi_of(sample);
-                mn = mn.min(m);
-                mx = mx.max(m);
+                if sample.freq < min_freq {
+                    min_freq = sample.freq;
+                }
+                if sample.freq > max_freq {
+                    max_freq = sample.freq;
+                }
             }
         }
     }
-    if mn > mx {
+    if min_freq > max_freq {
         return (60.0, 72.0);
     }
+    let mn = hz_to_midi(freq_reg_to_hz(min_freq, tracker.clock()));
+    let mx = hz_to_midi(freq_reg_to_hz(max_freq, tracker.clock()));
     let mut lo = (mn.floor() - 2.0).clamp(0.0, 127.0);
     let mut hi = (mx.ceil() + 2.0).clamp(0.0, 127.0);
     if hi - lo < 12.0 {
@@ -306,47 +311,67 @@ impl PitchView {
             }
         }
 
-        // Voice lines. A horizontal segment is drawn for every gated frame,
-        // so arpeggios look stepped. Vertical connectors appear only for
-        // small pitch moves (vibrato, slides), never for a note change.
+        // Voice lines. Consecutive gated frames with identical frequency are
+        // merged into a single horizontal segment to cut GPU draw calls.
         let voices = tracker.voice_count();
+        let line_width = if compact { 1.4_f32 } else { 1.8_f32 };
         for v in 0..voices {
             if !self.show[v] {
                 continue;
             }
             let base = VOICE_COLORS[v];
-            let mut prev: Option<f64> = None;
+            let dim = base.gamma_multiply(0.3);
+            let stroke_on = Stroke::new(line_width, base);
+            let stroke_off = Stroke::new(1.0_f32, dim);
+            let mut prev: Option<(u16, f64)> = None;
+            let mut run_start: Option<(u16, f32, f32, f32)> = None; // (freq, x0, x1, y)
             for i in 0..n {
                 let sample = tracker.frames[start + i][v];
                 let x0 = x_of(i);
                 let x1 = x_of(i + 1);
 
                 if !sample.has_pitch() {
-                    // Noise or silence: no pitch line is drawn for this frame.
+                    if let Some((_, rx0, rx1, ry)) = run_start.take() {
+                        painter.line_segment([pos2(rx0, ry), pos2(rx1, ry)], stroke_on);
+                    }
                     prev = None;
                     continue;
                 }
 
-                let m = tracker.midi_of(&sample);
+                let m = match prev {
+                    Some((pf, pm)) if pf == sample.freq => pm,
+                    _ => tracker.midi_of(&sample),
+                };
                 let y = y_of(m);
                 let gate = sample.gate();
-                let color = if gate { base } else { base.gamma_multiply(0.3) };
-                let stroke = Stroke::new(if compact { 1.4_f32 } else { 1.8_f32 }, color);
+
                 if gate {
-                    painter.line_segment([pos2(x0, y), pos2(x1, y)], stroke);
+                    match &mut run_start {
+                        Some((rf, _, rx1, _)) if *rf == sample.freq => {
+                            *rx1 = x1;
+                        }
+                        _ => {
+                            if let Some((_, rx0, rx1, ry)) = run_start.take() {
+                                painter.line_segment([pos2(rx0, ry), pos2(rx1, ry)], stroke_on);
+                            }
+                            run_start = Some((sample.freq, x0, x1, y));
+                        }
+                    }
+                } else if let Some((_, rx0, rx1, ry)) = run_start.take() {
+                    painter.line_segment([pos2(rx0, ry), pos2(rx1, ry)], stroke_on);
                 }
 
-                if let Some(pm) = prev
+                if let Some((pf, pm)) = prev
+                    && pf != sample.freq
                     && (m - pm).abs() < 1.5
                 {
-                    let connector = if gate {
-                        stroke
-                    } else {
-                        Stroke::new(1.0_f32, color)
-                    };
+                    let connector = if gate { stroke_on } else { stroke_off };
                     painter.line_segment([pos2(x0, y_of(pm)), pos2(x0, y)], connector);
                 }
-                prev = Some(m);
+                prev = Some((sample.freq, m));
+            }
+            if let Some((_, rx0, rx1, ry)) = run_start.take() {
+                painter.line_segment([pos2(rx0, ry), pos2(rx1, ry)], stroke_on);
             }
         }
 

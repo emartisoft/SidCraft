@@ -22,7 +22,7 @@ use eframe::egui::{
 use residfp::ChipModel;
 
 use crate::engine::dj::ModelDownloadProgress;
-use crate::engine::export::ExportFormat;
+use crate::engine::export::{ExportFormat, FFMPEG_DOCS_URL};
 use crate::engine::hvsc::HvscDownloadProgress;
 use crate::engine::player::{Player, try_lock_player};
 use crate::engine::playlist::playlist_display_name;
@@ -32,7 +32,7 @@ use crate::visuals::SPECTROGRAM_COLUMNS;
 use crate::format_sleep_timer_remaining;
 use crate::{
     ConfirmAction, ConnectTab, ExportJob, ExportTab, PlaylistDownloadProgress, SidcraftApp,
-    StilCommentDialog, UpdatePhase, View, VizMode, detect_lan_ip, playlist_rows_for_query,
+    StilCommentDialog, UpdatePhase, View, VizMode, detect_lan_ip,
 };
 
 mod dialogs;
@@ -90,20 +90,16 @@ fn paint_release_artwork(
     let tile_count = reveal_started_at
         .map(|started| artwork_visible_tile_count(started.elapsed()))
         .unwrap_or(ARTWORK_REVEAL_COLUMNS * ARTWORK_REVEAL_ROWS);
+    let mesh_color = Color32::WHITE.gamma_multiply(opacity);
     let mut mesh = egui::Mesh::with_texture(texture.id());
     mesh.add_rect_with_uv(
         image_rect,
         Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE.gamma_multiply(opacity),
+        mesh_color,
     );
     let center = image_rect.center();
     let rotation = -15.0_f32.to_radians();
     let (sin, cos) = rotation.sin_cos();
-    let tile_bounds_size = vec2(
-        image_size.x * cos.abs() + image_size.y * sin.abs(),
-        image_size.x * sin.abs() + image_size.y * cos.abs(),
-    );
-    let tile_bounds = Rect::from_min_size(center - tile_bounds_size * 0.5, tile_bounds_size);
     for vertex in &mut mesh.vertices {
         let offset = vertex.pos - center;
         vertex.pos = pos2(
@@ -111,6 +107,22 @@ fn paint_release_artwork(
             center.y + offset.x * sin + offset.y * cos,
         );
     }
+    let total_tiles = ARTWORK_REVEAL_COLUMNS * ARTWORK_REVEAL_ROWS;
+    if tile_count >= total_tiles {
+        // Reveal finished: emit a single clipped mesh instead of cloning 12 times.
+        ui.painter()
+            .with_clip_rect(panel_rect)
+            .add(egui::Shape::mesh(mesh));
+        return;
+    }
+    if tile_count == 0 {
+        return;
+    }
+    let tile_bounds_size = vec2(
+        image_size.x * cos.abs() + image_size.y * sin.abs(),
+        image_size.x * sin.abs() + image_size.y * cos.abs(),
+    );
+    let tile_bounds = Rect::from_min_size(center - tile_bounds_size * 0.5, tile_bounds_size);
     for &tile in reveal_order.iter().take(tile_count) {
         let column = tile % ARTWORK_REVEAL_COLUMNS;
         let row = tile / ARTWORK_REVEAL_COLUMNS;
@@ -174,8 +186,29 @@ fn paint_stil_comment_marquee(
     let center_y = rect.center().y + bob;
     let clipped = painter.with_clip_rect(rect);
     let fade_w = 4.0 * char_w;
+    let font = theme::mono(11.5);
     let mut utf8_buf = [0u8; 4];
-    for (i, ch) in text.chars().enumerate() {
+
+    // Batch consecutive fully-opaque middle characters into a single text call
+    // instead of shaping every character individually.
+    let mut opaque_start: Option<(usize, f32)> = None;
+    let mut opaque_end: usize = 0;
+
+    let flush_opaque = |start: &mut Option<(usize, f32)>, end: usize| {
+        if let Some((byte_start, x_start)) = start.take() {
+            if byte_start < end {
+                clipped.text(
+                    pos2(x_start, center_y),
+                    Align2::LEFT_CENTER,
+                    &text[byte_start..end],
+                    font.clone(),
+                    text_color,
+                );
+            }
+        }
+    };
+
+    for (i, (byte_idx, ch)) in text.char_indices().enumerate() {
         let x = rect.right() - offset + (i as f32 * char_w);
         if x + char_w <= rect.left() {
             continue;
@@ -183,25 +216,32 @@ fn paint_stil_comment_marquee(
         if x >= rect.right() {
             break;
         }
-        // Fade out over 4 characters at the left edge and fade in over 4
-        // characters at the right edge.
         let left_alpha = ((x - rect.left()) / fade_w).clamp(0.0, 1.0);
         let right_alpha = ((rect.right() - x) / fade_w).clamp(0.0, 1.0);
         let alpha = left_alpha.min(right_alpha);
-        let color = Color32::from_rgba_unmultiplied(
-            text_color.r(),
-            text_color.g(),
-            text_color.b(),
-            ((text_color.a() as f32) * alpha).round() as u8,
-        );
-        clipped.text(
-            pos2(x, center_y),
-            Align2::LEFT_CENTER,
-            ch.encode_utf8(&mut utf8_buf),
-            theme::mono(11.5),
-            color,
-        );
+        if alpha >= 0.99 {
+            if opaque_start.is_none() {
+                opaque_start = Some((byte_idx, x));
+            }
+            opaque_end = byte_idx + ch.len_utf8();
+        } else {
+            flush_opaque(&mut opaque_start, opaque_end);
+            let color = Color32::from_rgba_unmultiplied(
+                text_color.r(),
+                text_color.g(),
+                text_color.b(),
+                ((text_color.a() as f32) * alpha).round() as u8,
+            );
+            clipped.text(
+                pos2(x, center_y),
+                Align2::LEFT_CENTER,
+                ch.encode_utf8(&mut utf8_buf),
+                font.clone(),
+                color,
+            );
+        }
     }
+    flush_opaque(&mut opaque_start, opaque_end);
 }
 
 impl eframe::App for SidcraftApp {
@@ -241,15 +281,16 @@ impl eframe::App for SidcraftApp {
         self.handle_update_async();
         self.maybe_auto_check_updates();
         self.sync_network_state();
-        let now = self.now_playing();
-        self.media_session.update(&now);
+        self.update_media_session();
 
         // Pull the emulated voice state once per frame for the meters and scopes.
         // `try_lock` matters while a seek is fast-forwarding in the background:
         // blocking here would freeze the whole UI.
+        let minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
         let viz_mode = self.viz_mode;
-        let viz_visible = self.mini_mode || self.view == View::Player;
-        let show_meters_or_scopes = self.mini_mode || self.right_open || self.view == View::Player;
+        let viz_visible = !minimized && (self.mini_mode || self.view == View::Player);
+        let show_meters_or_scopes =
+            !minimized && (self.mini_mode || self.right_open || self.view == View::Player);
         let capture_audio = viz_visible
             && matches!(
                 viz_mode,
@@ -360,9 +401,9 @@ impl eframe::App for SidcraftApp {
                     .pitch
                     .set_sid_addresses(&self.sid_file.sid_addresses());
             }
-            self.viz_hub.drain(&self.viz_rx);
+            self.viz_hub.drain_for(&self.viz_rx, viz_mode);
             if let Some(cycle) = viz_cycle {
-                self.viz_hub.tick(cycle);
+                self.viz_hub.tick_for(cycle, viz_mode);
             }
         } else {
             while self.viz_rx.try_recv().is_ok() {}
@@ -522,38 +563,11 @@ impl eframe::App for SidcraftApp {
             self.hvsc_download_window(ctx);
         }
 
-        // Repaint only as fast as needed: real-time visuals/timing while playing
-        // or seeking, a precise wake-up for the inter-track gap, otherwise idle.
-        if let Some(until) = self.track_gap_until {
-            let wait = until.saturating_duration_since(Instant::now());
-            ctx.request_repaint_after(wait);
-        } else if (!self.paused && self.sid_file.name.is_empty() == false) || self.seeking {
-            // ~40 FPS for smooth meters, scopes and elapsed time while playing.
-            ctx.request_repaint_after(Duration::from_millis(25));
-        } else if self
-            .release_artwork_reveal_started_at
-            .is_some_and(|started| started.elapsed() < ARTWORK_REVEAL_INTERVAL * 12)
-        {
-            ctx.request_repaint_after(ARTWORK_REVEAL_INTERVAL);
-        } else if self.dj_announce_anim.is_animating()
-            || (self.cached_stil_marquee_text.is_some()
-                && self.view == View::Player
-                && !self.mini_mode)
-        {
-            // Keep the erase/type effect and visible STIL marquee smooth even while paused.
-            ctx.request_repaint_after(Duration::from_millis(25));
-        } else if self.view == View::Player
-            && !self.mini_mode
-            && self.player_bg_enabled
-            && self.player_bg_opacity > 0.0
-        {
-            // ~30 FPS for the continuous animated player background.
-            ctx.request_repaint_after(Duration::from_millis(33));
-        } else if self.sleep_timer_deadline.is_some() {
-            // Refresh the timer text once per second without slowing the
-            // real-time playback/visualisation repaint path.
-            ctx.request_repaint_after(Duration::from_secs(1));
-        } else if self.hvsc_loading
+        // Repaint only as fast as needed: minimized windows only wake for track
+        // timing; non-visualiser views slow down to keep elapsed time accurate;
+        // fully idle windows stay event-driven instead of polling at 2 Hz.
+        let playing_now = !self.paused && !self.sid_file.name.is_empty();
+        let active_loading = self.hvsc_loading
             || self
                 .csdb_releases
                 .as_ref()
@@ -570,12 +584,47 @@ impl eframe::App for SidcraftApp {
                 HvscDownloadProgress::Resolving { .. }
                     | HvscDownloadProgress::Downloading { .. }
                     | HvscDownloadProgress::Extracting { .. }
-            )
+            );
+        if let Some(until) = self.track_gap_until {
+            let wait = until.saturating_duration_since(Instant::now());
+            ctx.request_repaint_after(wait);
+        } else if minimized {
+            if let Some(deadline) = self.sleep_timer_deadline {
+                let wait = deadline.saturating_duration_since(Instant::now()).min(Duration::from_secs(1));
+                ctx.request_repaint_after(wait);
+            } else if playing_now && !self.song_timeout.is_zero() {
+                let remaining = self.song_timeout.saturating_sub(self.current_elapsed());
+                ctx.request_repaint_after(remaining.min(Duration::from_secs(1)));
+            } else if active_loading {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
+        } else if self.seeking {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        } else if playing_now && (viz_visible || self.right_open) {
+            // ~30 FPS (aligned with 60 Hz vsync) while meters or visualisers are visible.
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if playing_now {
+            // No live visualiser on screen: refresh elapsed time at ~4 FPS.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        } else if self
+            .release_artwork_reveal_started_at
+            .is_some_and(|started| started.elapsed() < ARTWORK_REVEAL_INTERVAL * 12)
         {
+            ctx.request_repaint_after(ARTWORK_REVEAL_INTERVAL);
+        } else if self.dj_announce_anim.is_animating() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.cached_stil_marquee_text.is_some()
+            && self.view == View::Player
+            && !self.mini_mode
+        {
+            // Keep visible STIL marquee readable while paused at a lower rate.
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.sleep_timer_deadline.is_some() {
+            // Refresh the timer text once per second without waking unnecessarily.
+            ctx.request_repaint_after(Duration::from_secs(1));
+        } else if active_loading {
             // Keep the loading state responsive without running at full rate.
             ctx.request_repaint_after(Duration::from_millis(100));
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 
@@ -1944,12 +1993,15 @@ impl SidcraftApp {
                 View::Player => {
                     let opacity = self.player_bg_opacity.clamp(0.05, 0.25);
                     if self.player_bg_enabled {
-                        if let Some(tex) = player_bg_texture(ui.ctx(), self.player_bg_image) {
+                        if let Some(tex) =
+                            player_bg_texture(ui.ctx(), &mut self.cached_player_bg, self.player_bg_image)
+                        {
                             let panel_rect = ui.max_rect();
-                            let uv = self.player_bg_anim.next_uv(
+                            let uv = self.player_bg_anim.uv(
                                 panel_rect.size(),
                                 tex.size_vec2(),
                                 Instant::now(),
+                                !self.paused,
                             );
                             ui.painter().image(
                                 tex.id(),
@@ -1958,6 +2010,8 @@ impl SidcraftApp {
                                 Color32::WHITE.gamma_multiply(opacity),
                             );
                         }
+                    } else {
+                        self.cached_player_bg = None;
                     }
                     self.player_view(ui);
                 }
@@ -3170,9 +3224,8 @@ impl SidcraftApp {
                 let mut play = None;
                 let mut select = None;
                 let total_rows = self.playlist.entries.len();
-                let visible_rows = playlist_rows_for_query(total_rows, &self.playlist_search, &matches);
-                let visible_count = visible_rows.len();
                 let filtering = !self.playlist_search.trim().is_empty();
+                let visible_count = if filtering { matches.len() } else { total_rows };
                 let scroll_to_selected = self.playlist_scroll_to_selected;
                 let selected_idx = self.selected_playlist_idx;
                 let mut drag_started: Option<usize> = None;
@@ -3198,7 +3251,11 @@ impl SidcraftApp {
                         }
                         let mut selected_rect: Option<Rect> = None;
                         for visible_row in row_range {
-                            let idx = visible_rows[visible_row];
+                            let idx = if filtering {
+                                matches[visible_row]
+                            } else {
+                                visible_row
+                            };
                             let entry = &self.playlist.entries[idx];
                             let selected = idx == selected_idx;
                             let row = playlist_row(
@@ -3236,7 +3293,11 @@ impl SidcraftApp {
                             if clip.contains(pointer) && !row_rects.is_empty() {
                                 // Insertion slot: the visible row whose centre is below
                                 // the pointer, or after the last visible row.
-                                let last_visible_idx = visible_rows.last().map_or(total_rows, |&i| i + 1);
+                                let last_visible_idx = if filtering {
+                                    matches.last().map_or(total_rows, |&i| i + 1)
+                                } else {
+                                    total_rows
+                                };
                                 let mut insert = last_visible_idx;
                                 for (idx, rect) in &row_rects {
                                     if pointer.y < rect.center().y {
@@ -3287,9 +3348,11 @@ impl SidcraftApp {
                         if scroll_to_selected {
                             if let Some(rect) = selected_rect {
                                 ui.scroll_to_rect(rect, None);
-                            } else if let Some(visible_pos) =
-                                visible_rows.iter().position(|&idx| idx == selected_idx)
-                            {
+                            } else if let Some(visible_pos) = if filtering {
+                                matches.iter().position(|&idx| idx == selected_idx)
+                            } else {
+                                (selected_idx < total_rows).then_some(selected_idx)
+                            } {
                                 let stride = 48.0 + ui.spacing().item_spacing.y;
                                 let top = ui.min_rect().top() + visible_pos as f32 * stride;
                                 let target = Rect::from_min_size(
@@ -4337,6 +4400,15 @@ impl SidcraftApp {
                                 .font(theme::regular(11.0))
                                 .color(t.text_faint),
                             );
+                            if matches!(
+                                self.export_settings.format,
+                                ExportFormat::Flac | ExportFormat::Mp3
+                            ) {
+                                ui.add_space(4.0);
+                                if ghost_button(ui, &t, "View FFmpeg installation guide").clicked() {
+                                    open_url(FFMPEG_DOCS_URL);
+                                }
+                            }
 
                             ui.add_space(10.0);
 
@@ -5919,12 +5991,17 @@ fn player_bg_bytes(choice: crate::PlayerBgImage) -> (&'static str, &'static [u8]
     }
 }
 
-fn player_bg_texture(ctx: &egui::Context, choice: crate::PlayerBgImage) -> Option<egui::TextureHandle> {
-    let (id_name, bytes) = player_bg_bytes(choice);
-    let id = egui::Id::new(id_name);
-    if let Some(tex) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
-        return Some(tex);
+fn player_bg_texture(
+    ctx: &egui::Context,
+    cache: &mut Option<(crate::PlayerBgImage, egui::TextureHandle)>,
+    choice: crate::PlayerBgImage,
+) -> Option<egui::TextureHandle> {
+    if let Some((cached, tex)) = cache.as_ref() {
+        if *cached == choice {
+            return Some(tex.clone());
+        }
     }
+    let (id_name, bytes) = player_bg_bytes(choice);
     let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
         .ok()?
         .into_rgba8();
@@ -5934,7 +6011,7 @@ fn player_bg_texture(ctx: &egui::Context, choice: crate::PlayerBgImage) -> Optio
         img.as_raw(),
     );
     let tex = ctx.load_texture(id_name, color_image, egui::TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    *cache = Some((choice, tex.clone()));
     Some(tex)
 }
 

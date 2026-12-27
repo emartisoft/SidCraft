@@ -14,6 +14,13 @@ use std::sync::Arc;
 use crate::engine::player::{Player, SamplingMethod};
 use crate::engine::sid_file::SidFile;
 
+/// Public documentation covering FFmpeg installation and setup.
+pub const FFMPEG_DOCS_URL: &str =
+    "https://github.com/emartisoft/SidCraft/blob/main/docs/DOCUMENTATION.md";
+
+/// Warning shown when FLAC/MP3 export cannot locate an FFmpeg binary.
+pub const FFMPEG_NOT_FOUND_MESSAGE: &str = "FFmpeg not found. Set FFMPEG_PATH to the full path of ffmpeg.exe, or add it to PATH and restart SidCraft.";
+
 /// Export format chosen by the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -383,10 +390,7 @@ fn ffmpeg_convert(
     metadata: &ExportMetadata,
 ) -> io::Result<()> {
     let ffmpeg = find_ffmpeg().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "ffmpeg bulunamadı. FFMPEG_PATH'i ffmpeg.exe'nin tam yoluna ayarlayın veya PATH'e ekleyip SidCraft'ı yeniden başlatın.",
-        )
+        io::Error::new(io::ErrorKind::NotFound, FFMPEG_NOT_FOUND_MESSAGE)
     })?;
 
     let mut command = command_no_window(&ffmpeg);
@@ -418,10 +422,10 @@ fn ffmpeg_convert(
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!(
-                "ffmpeg dönüşüm hatası ({}): {}",
+                "FFmpeg conversion failed ({}): {}",
                 ffmpeg.display(),
                 if stderr.trim().is_empty() {
-                    format!("çıkış kodu {:?}", out.status.code())
+                    format!("exit code {:?}", out.status.code())
                 } else {
                     stderr.trim().to_string()
                 }
@@ -436,7 +440,7 @@ fn ffmpeg_convert(
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::Other,
             format!(
-                "ffmpeg çıktı dosyası boş: {} ({} ){}",
+                "FFmpeg output file is empty: {} ({}){}",
                 output.display(),
                 ffmpeg.display(),
                 if stderr.trim().is_empty() {
@@ -449,7 +453,7 @@ fn ffmpeg_convert(
         Err(e) => Err(io::Error::new(
             io::ErrorKind::Other,
             format!(
-                "ffmpeg çıktı dosyası oluşturulamadı: {} ({}, ffmpeg: {}){}",
+                "FFmpeg could not create the output file: {} ({}, ffmpeg: {}){}",
                 output.display(),
                 e,
                 ffmpeg.display(),

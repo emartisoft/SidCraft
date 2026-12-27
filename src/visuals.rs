@@ -10,17 +10,17 @@ pub const SCOPE_DISPLAY_SAMPLES: usize = 256;
 pub const FFT_SIZE: usize = 1024;
 /// Number of log-spaced bands drawn by the spectrum analyser.
 pub const SPECTRUM_BANDS: usize = 72;
-/// Spectrogram history length (about four seconds at 40 fps).
+/// Spectrogram history length (about 5.3 seconds at 30 fps).
 pub const SPECTROGRAM_COLUMNS: usize = 160;
-const ATTACK_RATE: f32 = 0.7;
-const DECAY_RATE: f32 = 0.92;
+const ATTACK_RATE: f32 = 0.8;
+const DECAY_RATE: f32 = 0.895;
 const PEAK_HOLD_MS: u128 = 500;
-const SCOPE_PERSISTENCE: f32 = 0.6;
+const SCOPE_PERSISTENCE: f32 = 0.506;
 /// Everything quieter than this is drawn as silence.
 const SPECTRUM_FLOOR_DB: f32 = -64.0;
 const SPECTRUM_HOLD_MS: u128 = 650;
-/// How fast a spectrum band falls back after a transient (per frame).
-const SPECTRUM_RELEASE: f32 = 0.88;
+/// How fast a spectrum band falls back after a transient (per frame at ~30 fps).
+const SPECTRUM_RELEASE: f32 = 0.843;
 
 pub struct VuMeter {
     pub levels: Vec<f32>,
@@ -53,7 +53,7 @@ impl VuMeter {
                 self.peaks[i] = self.levels[i];
                 self.peak_hold[i] = now;
             } else if now.duration_since(self.peak_hold[i]).as_millis() > PEAK_HOLD_MS {
-                self.peaks[i] *= 0.95;
+                self.peaks[i] *= 0.934;
             }
         }
     }
@@ -195,7 +195,7 @@ impl Spectrum {
                 self.peaks[band] = self.bands[band];
                 self.peak_hold[band] = now;
             } else if now.duration_since(self.peak_hold[band]).as_millis() > SPECTRUM_HOLD_MS {
-                self.peaks[band] *= 0.94;
+                self.peaks[band] *= 0.921;
             }
         }
     }

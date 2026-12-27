@@ -188,6 +188,42 @@ impl Cia {
         (self.icr_pending & self.icr_mask & ICR_SOURCE_MASK) != 0
     }
 
+    /// Cycles until Timer A next underflows (for PSID-CIA polling).
+    /// Returns `u64::MAX` when Timer A is stopped.
+    #[inline]
+    pub fn cycles_until_timer_a_underflow(&self) -> u64 {
+        if self.cra & CRA_START == 0 {
+            return u64::MAX;
+        }
+        if self.icr_pending & ICR_TIMER_A != 0 {
+            return 1;
+        }
+        u64::from(self.counter_a) + 1
+    }
+
+    /// Cycles until an enabled IRQ/NMI source (Timer A or B) next fires.
+    /// Returns `u64::MAX` when no enabled timer can assert the line.
+    #[inline]
+    pub fn cycles_until_irq(&self) -> u64 {
+        if self.irq_line() {
+            return 1;
+        }
+        let mut best = u64::MAX;
+        let ta_running = self.cra & CRA_START != 0;
+        let ta_enabled = self.icr_mask & ICR_TIMER_A != 0;
+        let tb_running = self.crb & CRA_START != 0;
+        let tb_enabled = self.icr_mask & ICR_TIMER_B != 0;
+        let tb_counts_ta = (self.crb & CRB_INMODE_MASK) == CRB_INMODE_TA_UNDERFLOW;
+
+        if ta_running && (ta_enabled || (tb_running && tb_enabled && tb_counts_ta)) {
+            best = best.min(u64::from(self.counter_a) + 1);
+        }
+        if tb_running && tb_enabled && !tb_counts_ta {
+            best = best.min(u64::from(self.counter_b) + 1);
+        }
+        best
+    }
+
     /// Polls + clears the Timer A underflow flag without disturbing the mask.
     /// Used by PSID-CIA mode where the player drives `play()` directly instead
     /// of relying on the CPU to service an IRQ.

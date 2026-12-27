@@ -68,6 +68,13 @@ pub struct HeatMap {
     pub intensity: Vec<u8>,
     pub last_value: Vec<u8>,
     pub counts: Vec<u32>,
+    /// Sparse list of addresses whose `intensity` is currently non-zero.
+    /// Makes per-frame decay O(active) instead of scanning all 65,536 bytes.
+    active: Vec<u16>,
+    /// Membership flags matching `active` to keep insertions O(1) and duplicate-free.
+    in_active: Vec<bool>,
+    /// Monotonic counter bumped on every write or reset, used to cache region totals.
+    write_epoch: u64,
     /// Address picked in the UI, or `None`.
     pub selected: Option<u16>,
     /// Most recent writes to [`Self::selected`].
@@ -87,6 +94,9 @@ impl HeatMap {
             intensity: vec![0; 65536],
             last_value: vec![0; 65536],
             counts: vec![0; 65536],
+            active: Vec::with_capacity(512),
+            in_active: vec![false; 65536],
+            write_epoch: 0,
             selected: None,
             history: VecDeque::new(),
             recent: VecDeque::new(),
@@ -98,9 +108,14 @@ impl HeatMap {
 
     /// Clears everything and restarts the decay clock at `cycle`.
     pub fn reset_at(&mut self, cycle: u64) {
-        self.intensity.fill(0);
+        for addr in self.active.drain(..) {
+            let idx = addr as usize;
+            self.intensity[idx] = 0;
+            self.in_active[idx] = false;
+        }
         self.last_value.fill(0);
         self.counts.fill(0);
+        self.write_epoch = self.write_epoch.wrapping_add(1);
         self.history.clear();
         self.recent.clear();
         self.next_tick = cycle.saturating_add(self.cycles_per_frame);
@@ -123,11 +138,20 @@ impl HeatMap {
     }
 
     fn decay_by(&mut self, amount: u8) {
-        if amount == 0 {
+        if amount == 0 || self.active.is_empty() {
             return;
         }
-        for value in &mut self.intensity {
-            *value = value.saturating_sub(amount);
+        let mut i = 0;
+        while i < self.active.len() {
+            let idx = self.active[i] as usize;
+            let next = self.intensity[idx].saturating_sub(amount);
+            self.intensity[idx] = next;
+            if next == 0 {
+                self.in_active[idx] = false;
+                self.active.swap_remove(i);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -161,8 +185,13 @@ impl MemoryObserver for HeatMap {
         self.advance_to(ev.cycle);
         let i = ev.addr as usize;
         self.intensity[i] = 255;
+        if !self.in_active[i] {
+            self.in_active[i] = true;
+            self.active.push(ev.addr);
+        }
         self.last_value[i] = ev.value;
         self.counts[i] = self.counts[i].saturating_add(1);
+        self.write_epoch = self.write_epoch.wrapping_add(1);
         if self.recent.len() == RECENT_CAP {
             self.recent.pop_front();
         }
@@ -293,6 +322,10 @@ pub struct HeatMapView {
     pixels: Vec<Color32>,
     /// Intensity the corresponding texel was built from, to skip unchanged ones.
     seen: Vec<u8>,
+    /// Cached per-region write totals tied to `HeatMap::write_epoch` and tune range.
+    cached_writes_epoch: u64,
+    cached_tune: Option<(u16, u16)>,
+    cached_writes: [u64; MAX_ROWS],
     /// Forces a full recolour after a reset.
     force_repaint: bool,
 }
@@ -304,6 +337,9 @@ impl Default for HeatMapView {
             tex: None,
             pixels: vec![lut[0]; TEX_WIDTH * MAX_ROWS],
             seen: vec![0; TEX_WIDTH * MAX_ROWS],
+            cached_writes_epoch: u64::MAX,
+            cached_tune: None,
+            cached_writes: [0; MAX_ROWS],
             lut,
             force_repaint: true,
         }
@@ -336,10 +372,13 @@ impl HeatMapView {
         compact: bool,
     ) {
         let regions = regions(tune);
-        let mut dirty = self.force_repaint;
+        let full_rebuild = self.force_repaint || self.tex.is_none();
+        let mut row_dirty: [Option<(usize, usize)>; MAX_ROWS] = [None; MAX_ROWS];
         for (row, region) in regions.iter().enumerate() {
             let n = region.len();
             let start = usize::from(region.start);
+            let mut min_x = TEX_WIDTH;
+            let mut max_x = 0usize;
             for x in 0..TEX_WIDTH {
                 let a0 = x * n / TEX_WIDTH;
                 let a1 = (((x + 1) * n + TEX_WIDTH - 1) / TEX_WIDTH).max(a0 + 1);
@@ -352,22 +391,51 @@ impl HeatMapView {
                 if self.force_repaint || self.seen[idx] != value {
                     self.seen[idx] = value;
                     self.pixels[idx] = self.lut[value as usize];
-                    dirty = true;
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if x > max_x {
+                        max_x = x;
+                    }
                 }
+            }
+            if min_x <= max_x {
+                row_dirty[row] = Some((min_x, max_x));
             }
         }
         self.force_repaint = false;
-        if dirty || self.tex.is_none() {
+        let options = TextureOptions::NEAREST;
+        if full_rebuild {
             let image = egui::ColorImage {
                 size: [TEX_WIDTH, MAX_ROWS],
                 pixels: self.pixels.clone(),
             };
-            let options = TextureOptions::NEAREST;
             match &mut self.tex {
                 Some(tex) => tex.set(image, options),
                 None => {
                     self.tex = Some(ui.ctx().load_texture("sidcraft-heatmap", image, options));
                 }
+            }
+        } else if let Some(tex) = &mut self.tex {
+            // Upload only the modified horizontal span of each changed row.
+            for (row, span) in row_dirty.iter().enumerate() {
+                if let Some((min_x, max_x)) = *span {
+                    let width = max_x - min_x + 1;
+                    let base = row * TEX_WIDTH + min_x;
+                    let patch = egui::ColorImage {
+                        size: [width, 1],
+                        pixels: self.pixels[base..base + width].to_vec(),
+                    };
+                    tex.set_partial([min_x, row], patch, options);
+                }
+            }
+        }
+
+        if self.cached_writes_epoch != heat.write_epoch || self.cached_tune != tune {
+            self.cached_writes_epoch = heat.write_epoch;
+            self.cached_tune = tune;
+            for (row, region) in regions.iter().enumerate() {
+                self.cached_writes[row] = count_writes(heat, region);
             }
         }
 
@@ -433,7 +501,7 @@ impl HeatMapView {
                     FontId::monospace(8.5),
                     text_color,
                 );
-                let writes = count_writes(heat, region);
+                let writes = self.cached_writes[row];
                 painter.text(
                     pos2(body.left(), top + 25.0),
                     Align2::LEFT_TOP,

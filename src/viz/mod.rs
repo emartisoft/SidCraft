@@ -78,6 +78,7 @@ impl VizHub {
     /// Drains the emulation channel. Drops events once the per-frame budget is
     /// exhausted so a pathological tune cannot stall the UI thread; the rest
     /// are handled on the following frame.
+    #[allow(dead_code)]
     pub fn drain(&mut self, rx: &Receiver<WriteEvent>) {
         const MAX_EVENTS_PER_FRAME: usize = 120_000;
         let mut processed = 0;
@@ -90,11 +91,50 @@ impl VizHub {
         }
     }
 
+    /// Drains the emulation channel into only the currently visible visualiser.
+    pub fn drain_for(&mut self, rx: &Receiver<WriteEvent>, mode: crate::VizMode) {
+        const MAX_EVENTS_PER_FRAME: usize = 120_000;
+        let mut processed = 0;
+        match mode {
+            crate::VizMode::PitchGraph => {
+                while let Ok(ev) = rx.try_recv() {
+                    self.pitch.on_write(ev);
+                    processed += 1;
+                    if processed >= MAX_EVENTS_PER_FRAME {
+                        break;
+                    }
+                }
+            }
+            crate::VizMode::MemoryHeatMap => {
+                while let Ok(ev) = rx.try_recv() {
+                    self.heat.on_write(ev);
+                    processed += 1;
+                    if processed >= MAX_EVENTS_PER_FRAME {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                while rx.try_recv().is_ok() {}
+            }
+        }
+    }
+
     /// Advances time-based state (frame sampling and heat decay) even while no
     /// writes are arriving, e.g. when a voice holds a note.
+    #[allow(dead_code)]
     pub fn tick(&mut self, cycle: u64) {
         self.pitch.tick(cycle);
         self.heat.tick(cycle);
+    }
+
+    /// Advances time-based state only for the currently visible visualiser.
+    pub fn tick_for(&mut self, cycle: u64, mode: crate::VizMode) {
+        match mode {
+            crate::VizMode::PitchGraph => self.pitch.tick(cycle),
+            crate::VizMode::MemoryHeatMap => self.heat.tick(cycle),
+            _ => {}
+        }
     }
 }
 

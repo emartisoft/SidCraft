@@ -514,6 +514,17 @@ impl PlayerBgAnimation {
 
     /// Advances the 30-degree bouncing crop window and returns normalised UV bounds.
     pub fn next_uv(&mut self, panel_size: egui::Vec2, tex_size: egui::Vec2, now: Instant) -> egui::Rect {
+        self.uv(panel_size, tex_size, now, true)
+    }
+
+    /// Computes normalised UV bounds, only advancing position when `advance` is true.
+    pub fn uv(
+        &mut self,
+        panel_size: egui::Vec2,
+        tex_size: egui::Vec2,
+        now: Instant,
+        advance: bool,
+    ) -> egui::Rect {
         if panel_size.x <= 0.0 || panel_size.y <= 0.0 || tex_size.x <= 0.0 || tex_size.y <= 0.0 {
             return egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
         }
@@ -536,11 +547,16 @@ impl PlayerBgAnimation {
         let max_y = (tex_size.y - ch).max(0.0);
 
         if let Some(last) = self.last_tick {
-            let dt = now.saturating_duration_since(last).as_secs_f32().min(0.1);
+            if advance {
+                let dt = now.saturating_duration_since(last).as_secs_f32().min(0.1);
+                self.pos += self.vel * dt;
+                Self::reflect_axis(&mut self.pos.x, &mut self.vel.x, max_x);
+                Self::reflect_axis(&mut self.pos.y, &mut self.vel.y, max_y);
+            } else {
+                self.pos.x = self.pos.x.clamp(0.0, max_x);
+                self.pos.y = self.pos.y.clamp(0.0, max_y);
+            }
             self.last_tick = Some(now);
-            self.pos += self.vel * dt;
-            Self::reflect_axis(&mut self.pos.x, &mut self.vel.x, max_x);
-            Self::reflect_axis(&mut self.pos.y, &mut self.vel.y, max_y);
         } else {
             self.pos = egui::vec2(max_x * 0.5, max_y * 0.5);
             self.last_tick = Some(now);
@@ -859,6 +875,7 @@ fn playlist_search_indices(entries: &[playlist::PlaylistEntry], query: &str) -> 
 
 /// Playlist indices that should be rendered for the current search query.
 /// With no query every entry is shown; otherwise only the matches are shown.
+#[cfg(test)]
 fn playlist_rows_for_query(entry_count: usize, query: &str, matches: &[usize]) -> Vec<usize> {
     if query.trim().is_empty() {
         (0..entry_count).collect()
@@ -1142,8 +1159,24 @@ pub struct SidcraftApp {
     voice_levels_buf: Vec<u8>,
     /// Cached GPU texture for the spectrogram waterfall display.
     spectrogram_texture: Option<egui::TextureHandle>,
+    /// Reusable pixel buffer for the spectrogram waterfall display.
+    spectrogram_pixels: Vec<egui::Color32>,
+    /// Row count corresponding to `spectrogram_pixels`.
+    spectrogram_rows: usize,
     /// Set whenever a new column is pushed to `spectrogram`.
     spectrogram_dirty: bool,
+    /// Cached GPU texture for the plasma demo effect.
+    plasma_texture: Option<egui::TextureHandle>,
+    /// Reusable pixel buffer for the plasma demo effect.
+    plasma_pixels: Vec<egui::Color32>,
+    /// Cached tiling texture for the checkerboard demo effect.
+    checker_texture: Option<egui::TextureHandle>,
+    /// Reusable scratch buffer for polyline visualisers (scope, oscilloscope, ADSR, filter).
+    viz_points_scratch: Vec<egui::Pos2>,
+    /// Cached active player background texture so unused backgrounds can be freed.
+    cached_player_bg: Option<(PlayerBgImage, egui::TextureHandle)>,
+    /// Cached filter curve points per chip to skip recomputing when parameters match.
+    filter_curve_cache: Vec<((u16, u8, bool, bool, bool, u32, usize), Vec<egui::Pos2>)>,
 
     // Song timing
     song_elapsed: Duration,
@@ -1653,6 +1686,7 @@ impl SidcraftApp {
             config.dj_language.clone(),
         );
         let dj_mixer = dj.mixer();
+        let dj_speaking = dj.speaking_flag();
 
         // Start with a silent player so the startup tune's init routine is
         // prepared asynchronously by `load_sid_direct`.
@@ -1701,21 +1735,25 @@ impl SidcraftApp {
                 // output while it speaks; the resulting mono delta is applied to
                 // both stereo channels so the per-SID panning is preserved.
                 let mut speaking = false;
-                if let Ok(mut mixer) = dj_mixer.try_lock() {
-                    dj_mono.resize(frames, 0.0);
-                    dj_before.resize(frames, 0.0);
-                    for frame in 0..frames {
-                        let mono = (left[frame] + right[frame]) * 0.5;
-                        dj_before[frame] = mono;
-                        dj_mono[frame] = mono;
+                if dj_speaking.load(Ordering::Acquire) {
+                    if let Ok(mut mixer) = dj_mixer.try_lock() {
+                        if mixer.is_speaking() {
+                            dj_mono.resize(frames, 0.0);
+                            dj_before.resize(frames, 0.0);
+                            for frame in 0..frames {
+                                let mono = (left[frame] + right[frame]) * 0.5;
+                                dj_before[frame] = mono;
+                                dj_mono[frame] = mono;
+                            }
+                            mixer.mix(&mut dj_mono, paused);
+                            for frame in 0..frames {
+                                let delta = dj_mono[frame] - dj_before[frame];
+                                left[frame] = (left[frame] + delta).clamp(-0.999_5, 0.999_5);
+                                right[frame] = (right[frame] + delta).clamp(-0.999_5, 0.999_5);
+                            }
+                            speaking = mixer.is_speaking();
+                        }
                     }
-                    mixer.mix(&mut dj_mono, paused);
-                    for frame in 0..frames {
-                        let delta = dj_mono[frame] - dj_before[frame];
-                        left[frame] = (left[frame] + delta).clamp(-0.999_5, 0.999_5);
-                        right[frame] = (right[frame] + delta).clamp(-0.999_5, 0.999_5);
-                    }
-                    speaking = mixer.is_speaking();
                 }
                 voice_active_audio.store(speaking, Ordering::Relaxed);
                 let fade = f32::from_bits(fade_handle.load(Ordering::Relaxed));
@@ -1826,7 +1864,15 @@ impl SidcraftApp {
             voice_mutes: vec![false; sid_count * 3],
             voice_levels_buf: Vec::with_capacity(sid_count * 3),
             spectrogram_texture: None,
+            spectrogram_pixels: Vec::new(),
+            spectrogram_rows: 0,
             spectrogram_dirty: false,
+            plasma_texture: None,
+            plasma_pixels: Vec::new(),
+            checker_texture: None,
+            viz_points_scratch: Vec::new(),
+            cached_player_bg: None,
+            filter_curve_cache: Vec::new(),
             song_elapsed: Duration::ZERO,
             song_resumed_at: Instant::now(),
             song_timeout: Duration::from_secs(180),
@@ -2226,7 +2272,7 @@ impl SidcraftApp {
         if Instant::now() < self.audio_device_check_at {
             return;
         }
-        self.audio_device_check_at = Instant::now() + Duration::from_secs(2);
+        self.audio_device_check_at = Instant::now() + Duration::from_secs(5);
 
         let current_id = match AudioOutput::default_device_id() {
             Ok(id) => id,
@@ -3051,6 +3097,19 @@ impl SidcraftApp {
         }
     }
 
+    /// Updates the OS media session directly from borrowed strings without allocating.
+    pub fn update_media_session(&mut self) {
+        let title: &str = if !self.sid_file.name.is_empty() {
+            &self.sid_file.name
+        } else if let Some(entry) = self.playlist.entries.get(self.selected_playlist_idx) {
+            &entry.display_name
+        } else {
+            ""
+        };
+        self.media_session
+            .update_fields(&self.sid_file.md5, title, &self.sid_file.author, !self.paused);
+    }
+
     /// Publishes the latest playback metadata into `PlayerHandle` so the 250 ms
     /// `PlayerCore` loop can broadcast accurate `PlayerState` updates.
     pub fn sync_network_state(&self) {
@@ -3075,52 +3134,90 @@ impl SidcraftApp {
         let playlist_entries = &self.playlist.entries;
         let playlist_files = &self.playlist_files;
         let playlist_path = &self.playlist_path;
+        let has_ws_clients = self.player_handle.has_ws_clients();
 
         self.player_handle.update_snapshot_with(|snap| {
-            snap.playing = playing;
+            let mut changed = false;
+            if snap.playing != playing {
+                snap.playing = playing;
+                changed = true;
+            }
             if snap.track_title != track_title {
                 snap.track_title.clear();
                 snap.track_title.push_str(track_title);
+                changed = true;
             }
             if snap.track_author != *track_author {
                 snap.track_author.clear();
                 snap.track_author.push_str(track_author);
+                changed = true;
             }
-            snap.track_index = track_index;
-            let playlist_name = playlist::playlist_display_name(playlist_path);
-            if snap.playlist != playlist_name {
-                snap.playlist = playlist_name;
+            if snap.track_index != track_index {
+                snap.track_index = track_index;
+                changed = true;
             }
-            snap.song_elapsed = song_elapsed;
-            snap.song_resumed_at = song_resumed_at;
-            snap.duration_secs = duration_secs;
-            snap.volume = vol;
+            let playlist_stem = playlist_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            if snap.playlist != playlist_stem {
+                let playlist_name = playlist::playlist_display_name(playlist_path);
+                if snap.playlist != playlist_name {
+                    snap.playlist = playlist_name;
+                    changed = true;
+                }
+            }
+            if snap.song_elapsed != song_elapsed || snap.song_resumed_at != song_resumed_at {
+                snap.song_elapsed = song_elapsed;
+                snap.song_resumed_at = song_resumed_at;
+                changed = true;
+            }
+            if snap.duration_secs != duration_secs {
+                snap.duration_secs = duration_secs;
+                changed = true;
+            }
+            if snap.volume != vol {
+                snap.volume = vol;
+                changed = true;
+            }
 
-            if snap.tracks.len() != playlist_entries.len()
-                || snap
-                    .tracks
-                    .iter()
-                    .zip(playlist_entries)
-                    .any(|(a, b)| a != &b.display_name)
-            {
-                snap.tracks.clear();
-                snap.tracks
-                    .extend(playlist_entries.iter().map(|e| e.display_name.clone()));
-            }
-            if snap.playlists.len() != playlist_files.len()
-                || snap
-                    .playlists
-                    .iter()
-                    .zip(playlist_files)
-                    .any(|(a, b)| *a != playlist::playlist_display_name(b))
-            {
-                snap.playlists.clear();
-                snap.playlists.extend(
-                    playlist_files
+            // Avoid full playlist scans/allocations every frame when no WS client is connected.
+            if has_ws_clients || snap.tracks.len() != playlist_entries.len() {
+                if snap.tracks.len() != playlist_entries.len()
+                    || snap
+                        .tracks
                         .iter()
-                        .map(|p| playlist::playlist_display_name(p)),
-                );
+                        .zip(playlist_entries)
+                        .any(|(a, b)| a != &b.display_name)
+                {
+                    snap.tracks.clear();
+                    snap.tracks
+                        .extend(playlist_entries.iter().map(|e| e.display_name.clone()));
+                    changed = true;
+                }
             }
+            if has_ws_clients || snap.playlists.len() != playlist_files.len() {
+                if snap.playlists.len() != playlist_files.len()
+                    || snap
+                        .playlists
+                        .iter()
+                        .zip(playlist_files)
+                        .any(|(a, b)| {
+                            b.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map_or(true, |stem| a != stem)
+                        })
+                {
+                    snap.playlists.clear();
+                    snap.playlists.extend(
+                        playlist_files
+                            .iter()
+                            .map(|p| playlist::playlist_display_name(p)),
+                    );
+                    changed = true;
+                }
+            }
+            changed
         });
     }
 
@@ -6888,6 +6985,7 @@ fn main() -> eframe::Result<()> {
     // Start the tokio runtime and bind both HTTP servers before opening the GUI
     // so port conflicts fail immediately with a clear message.
     let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
         .enable_all()
         .build()
     {

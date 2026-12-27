@@ -30,8 +30,10 @@ const SCOPE_BUFFER_SIZE: usize = 1024;
 const ANALYSIS_BUFFER_SIZE: usize = 2048;
 /// Piano-roll history length (about five seconds at 100 columns/s).
 const NOTE_HISTORY_SIZE: usize = 512;
-/// Envelope sampling divisor (sample envelope every N audio samples)
-const ENVELOPE_SAMPLE_DIVISOR: usize = 4;
+/// Envelope sampling divisor (sample envelope every N audio samples).
+/// 16 gives ~2.75 kHz at 44.1 kHz — plenty for the scope/ADSR displays while
+/// cutting `sid.read_state()` calls by 4x on the audio thread.
+const ENVELOPE_SAMPLE_DIVISOR: usize = 16;
 
 /// Sentinel return address pushed onto the stack so JSR'd routines RTS to $0000,
 /// where we plant an RTS opcode to halt single-stepping cleanly.
@@ -507,39 +509,55 @@ impl Player {
 
         let sid_count = self.cpu.memory.sids.len();
 
-        for sample in buffer.iter_mut() {
-            self.cycle_accumulator += self.cycles_per_sample;
-            while self.cycle_accumulator >= 1.0 {
-                if !self.advance_one_step() {
-                    buffer.fill(0.0);
-                    return;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for sample in buffer.iter_mut() {
+                self.cycle_accumulator += self.cycles_per_sample;
+                while self.cycle_accumulator >= 1.0 {
+                    if !self.advance_one_step() {
+                        return false;
+                    }
+                }
+
+                let sum: i32 = self
+                    .cpu
+                    .memory
+                    .sids
+                    .iter()
+                    .map(|s| i32::from(s.sid.output()))
+                    .sum();
+                *sample = mix_sample(sum, sid_count);
+
+                if self.capture_audio_samples {
+                    self.analysis_buffer[self.analysis_write_pos] = *sample;
+                    self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
+                }
+
+                if self.capture_notes {
+                    self.note_sample_counter += 1;
+                    if self.note_sample_counter >= self.note_sample_divisor {
+                        self.note_sample_counter = 0;
+                        self.capture_notes();
+                    }
+                }
+
+                if self.capture_envelopes {
+                    self.capture_envelope_history();
                 }
             }
-
-            let sum: i32 = self
-                .cpu
-                .memory
-                .sids
-                .iter()
-                .map(|s| i32::from(s.sid.output()))
-                .sum();
-            *sample = mix_sample(sum, sid_count);
-
-            if self.capture_audio_samples {
-                self.analysis_buffer[self.analysis_write_pos] = *sample;
-                self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
+            true
+        }));
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                buffer.fill(0.0);
             }
-
-            if self.capture_notes {
-                self.note_sample_counter += 1;
-                if self.note_sample_counter >= self.note_sample_divisor {
-                    self.note_sample_counter = 0;
-                    self.capture_notes();
-                }
-            }
-
-            if self.capture_envelopes {
-                self.capture_envelope_history();
+            Err(_) => {
+                self.playback_error = Some(format!(
+                    "Invalid CPU opcode at ${:04X}",
+                    self.cpu.registers.program_counter
+                ));
+                self.paused = true;
+                buffer.fill(0.0);
             }
         }
     }
@@ -559,49 +577,82 @@ impl Player {
 
         let sid_count = self.cpu.memory.sids.len().max(1);
         let scale = 1.0 / (32768.0 * sid_count as f32);
+        // Precompute per-SID stereo gains once per callback instead of per sample.
+        let mut gains = [(1.0_f32, 1.0_f32); 3];
+        for (i, slot) in gains.iter_mut().enumerate().take(sid_count.min(3)) {
+            let (gl, gr) = self
+                .pan_positions
+                .get(i)
+                .copied()
+                .unwrap_or(PanPosition::Center)
+                .gains();
+            *slot = (gl * scale, gr * scale);
+        }
 
-        for frame in 0..frames {
-            self.cycle_accumulator += self.cycles_per_sample;
-            while self.cycle_accumulator >= 1.0 {
-                if !self.advance_one_step() {
-                    left[..frames].fill(0.0);
-                    right[..frames].fill(0.0);
-                    return;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for frame in 0..frames {
+                self.cycle_accumulator += self.cycles_per_sample;
+                while self.cycle_accumulator >= 1.0 {
+                    if !self.advance_one_step() {
+                        return false;
+                    }
+                }
+
+                let mut left_sample = 0.0f32;
+                let mut right_sample = 0.0f32;
+                for (index, sid_chip) in self.cpu.memory.sids.iter().enumerate() {
+                    let (gain_l, gain_r) = if index < 3 {
+                        gains[index]
+                    } else {
+                        let (gl, gr) = self
+                            .pan_positions
+                            .get(index)
+                            .copied()
+                            .unwrap_or(PanPosition::Center)
+                            .gains();
+                        (gl * scale, gr * scale)
+                    };
+                    let output = f32::from(sid_chip.sid.output());
+                    left_sample += output * gain_l;
+                    right_sample += output * gain_r;
+                }
+                left[frame] = left_sample.clamp(-0.999_5, 0.999_5);
+                right[frame] = right_sample.clamp(-0.999_5, 0.999_5);
+
+                if self.capture_audio_samples {
+                    let mono = (left[frame] + right[frame]) * 0.5;
+                    self.analysis_buffer[self.analysis_write_pos] = mono;
+                    self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
+                }
+
+                if self.capture_notes {
+                    self.note_sample_counter += 1;
+                    if self.note_sample_counter >= self.note_sample_divisor {
+                        self.note_sample_counter = 0;
+                        self.capture_notes();
+                    }
+                }
+
+                if self.capture_envelopes {
+                    self.capture_envelope_history();
                 }
             }
-
-            let mut left_sample = 0.0f32;
-            let mut right_sample = 0.0f32;
-            for (index, sid_chip) in self.cpu.memory.sids.iter().enumerate() {
-                let (gain_l, gain_r) = self
-                    .pan_positions
-                    .get(index)
-                    .copied()
-                    .unwrap_or(PanPosition::Center)
-                    .gains();
-                let output = f32::from(sid_chip.sid.output()) * scale;
-                left_sample += output * gain_l;
-                right_sample += output * gain_r;
+            true
+        }));
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                left[..frames].fill(0.0);
+                right[..frames].fill(0.0);
             }
-            left[frame] = left_sample.clamp(-0.999_5, 0.999_5);
-            right[frame] = right_sample.clamp(-0.999_5, 0.999_5);
-
-            if self.capture_audio_samples {
-                let mono = (left[frame] + right[frame]) * 0.5;
-                self.analysis_buffer[self.analysis_write_pos] = mono;
-                self.analysis_write_pos = (self.analysis_write_pos + 1) % ANALYSIS_BUFFER_SIZE;
-            }
-
-            if self.capture_notes {
-                self.note_sample_counter += 1;
-                if self.note_sample_counter >= self.note_sample_divisor {
-                    self.note_sample_counter = 0;
-                    self.capture_notes();
-                }
-            }
-
-            if self.capture_envelopes {
-                self.capture_envelope_history();
+            Err(_) => {
+                self.playback_error = Some(format!(
+                    "Invalid CPU opcode at ${:04X}",
+                    self.cpu.registers.program_counter
+                ));
+                self.paused = true;
+                left[..frames].fill(0.0);
+                right[..frames].fill(0.0);
             }
         }
     }
@@ -617,51 +668,61 @@ impl Player {
         let target = (f64::from(seconds.max(0.0)) * f64::from(self.clock_hz)) as u64;
         let mut done: u64 = 0;
 
-        while done < target {
-            if cancel.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let idle = self.drive_mode != DriveMode::Interrupt
-                && self.cpu.registers.program_counter == SENTINEL_PC;
-
-            if idle {
-                let chunk = if self.drive_mode == DriveMode::Frame {
-                    self.cycles_per_frame
-                        .saturating_sub(self.frame_cycle_count)
-                        .max(1)
-                } else {
-                    // PSID/CIA tunes kick play on timer underflow; small chunks
-                    // keep the sequencer's own timing intact while seeking.
-                    self.cycles_per_frame.min(1024)
-                };
-                let step = u64::from(chunk).min(target - done);
-                #[allow(clippy::cast_possible_truncation)]
-                let step_u32 = step as u32;
-
-                if self.drive_mode != DriveMode::Frame {
-                    self.cpu.memory.tick(step);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            while done < target {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-                for sid_chip in &mut self.cpu.memory.sids {
-                    sid_chip.sid.clock_delta(step_u32);
-                }
-                self.cpu.cycles += step;
-                self.frame_cycle_count = self.frame_cycle_count.saturating_add(step_u32);
-                done += step;
 
-                if self.should_kick_play() {
-                    reset_stack_pointer(&mut self.cpu);
-                    self.cpu.memory.set_bank_config(self.play_iomap);
-                    self.cpu.registers.program_counter = self.play_address;
-                }
-                continue;
-            }
+                let idle = self.drive_mode != DriveMode::Interrupt
+                    && self.cpu.registers.program_counter == SENTINEL_PC;
 
-            let before = self.cpu.cycles;
-            if !self.advance_one_step() {
-                break;
+                if idle {
+                    let chunk = if self.drive_mode == DriveMode::Frame {
+                        self.cycles_per_frame
+                            .saturating_sub(self.frame_cycle_count)
+                            .max(1)
+                    } else {
+                        // PSID/CIA tunes kick play on timer underflow; small chunks
+                        // keep the sequencer's own timing intact while seeking.
+                        self.cycles_per_frame.min(1024)
+                    };
+                    let step = u64::from(chunk).min(target - done);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let step_u32 = step as u32;
+
+                    if self.drive_mode != DriveMode::Frame {
+                        self.cpu.memory.tick(step);
+                    }
+                    for sid_chip in &mut self.cpu.memory.sids {
+                        sid_chip.sid.clock_delta(step_u32);
+                    }
+                    self.cpu.cycles += step;
+                    self.frame_cycle_count = self.frame_cycle_count.saturating_add(step_u32);
+                    done += step;
+
+                    if self.should_kick_play() {
+                        reset_stack_pointer(&mut self.cpu);
+                        self.cpu.memory.set_bank_config(self.play_iomap);
+                        self.cpu.registers.program_counter = self.play_address;
+                    }
+                    continue;
+                }
+
+                let before = self.cpu.cycles;
+                if !self.advance_one_step() {
+                    break;
+                }
+                done += self.cpu.cycles - before;
             }
-            done += self.cpu.cycles - before;
+        }))
+        .is_err();
+        if panicked {
+            self.playback_error = Some(format!(
+                "Invalid CPU opcode at ${:04X}",
+                self.cpu.registers.program_counter
+            ));
+            self.paused = true;
         }
 
         // `advance_one_step` keeps subtracting from the sample accumulator; start
@@ -674,8 +735,11 @@ impl Player {
     /// routine is running) and ticks all per-cycle peripherals by the same delta.
     /// Returns `false` to halt the buffer (runaway routine, etc.).
     fn advance_one_step(&mut self) -> bool {
-        // Writes inside this instruction are time-stamped with its start cycle.
-        self.cpu.memory.set_cycle(self.cpu.cycles);
+        // Writes inside this instruction are time-stamped with its start cycle
+        // only when a memory visualiser is actively watching.
+        if self.cpu.memory.watch_mode() != WatchMode::Off {
+            self.cpu.memory.set_cycle(self.cpu.cycles);
+        }
         let at_sentinel = self.cpu.registers.program_counter == SENTINEL_PC;
 
         // NMI is edge-triggered (rising edge on CIA2 IRQ line) and non-maskable.
@@ -712,37 +776,39 @@ impl Player {
             self.force_irq_service();
             IRQ_ENTRY_CYCLES
         } else if at_sentinel {
-            if self.drive_mode == DriveMode::Frame {
-                let acc_cycles = (self.cycle_accumulator.floor() as u64).max(1);
-                if self.play_address == 0 {
-                    acc_cycles
-                } else {
-                    let until_play = u64::from(
-                        self.cycles_per_frame
-                            .saturating_sub(self.frame_cycle_count)
-                            .max(1),
-                    );
+            let acc_cycles = (self.cycle_accumulator.floor() as u64).max(1);
+            match self.drive_mode {
+                DriveMode::Frame => {
+                    if self.play_address == 0 {
+                        acc_cycles
+                    } else {
+                        let until_play = u64::from(
+                            self.cycles_per_frame
+                                .saturating_sub(self.frame_cycle_count)
+                                .max(1),
+                        );
+                        acc_cycles.min(until_play)
+                    }
+                }
+                DriveMode::PsidCia => {
+                    let until_play = self.cpu.memory.cia1.cycles_until_timer_a_underflow();
                     acc_cycles.min(until_play)
                 }
-            } else {
-                1
+                DriveMode::Interrupt => {
+                    let until_irq = self
+                        .cpu
+                        .memory
+                        .cia1
+                        .cycles_until_irq()
+                        .min(self.cpu.memory.cia2.cycles_until_irq())
+                        .min(self.cpu.memory.vic.cycles_until_raster_irq());
+                    acc_cycles.min(until_irq)
+                }
             }
         } else {
-            // A malformed tune can drive mos6502 into an unimplemented opcode,
-            // which panics. Letting that panic escape the audio callback would
-            // poison the player mutex and make every UI button silently stop
-            // working, so turn it into a normal playback error instead.
-            let stepped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.cpu.single_step();
-            }));
-            if stepped.is_err() {
-                self.playback_error = Some(format!(
-                    "Invalid CPU opcode at ${:04X}",
-                    self.cpu.registers.program_counter
-                ));
-                self.paused = true;
-                return false;
-            }
+            // Panics from unimplemented opcodes are caught once per audio
+            // callback / seek loop so LLVM can inline the inner CPU step.
+            self.cpu.single_step();
             self.cpu.cycles - prev_cycles
         };
         if elapsed == 0 {
@@ -765,7 +831,7 @@ impl Player {
         // moment. Re-arm the edge latch so a timer underflow that happens later
         // in this same tick is still seen as a fresh rising edge; sampling only
         // at instruction boundaries would miss it and stall NMI-driven tunes.
-        if self.cpu.memory.take_nmi_ack_seen() {
+        if self.drive_mode == DriveMode::Interrupt && self.cpu.memory.take_nmi_ack_seen() {
             self.last_nmi_state = false;
         }
         #[allow(clippy::cast_possible_truncation)]

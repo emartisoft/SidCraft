@@ -85,7 +85,10 @@ pub struct NowPlaying {
 /// overlay control SidCraft, and publishes the current track title/artist.
 pub struct MediaSession {
     inner: Option<MediaControls>,
-    last_key: String,
+    last_md5: String,
+    last_title: String,
+    last_artist: String,
+    last_playing: Option<bool>,
 }
 
 impl MediaSession {
@@ -93,7 +96,10 @@ impl MediaSession {
     pub fn new() -> Self {
         Self {
             inner: None,
-            last_key: String::new(),
+            last_md5: String::new(),
+            last_title: String::new(),
+            last_artist: String::new(),
+            last_playing: None,
         }
     }
 
@@ -149,25 +155,40 @@ impl MediaSession {
     }
 
     /// Publishes the current track to the OS. No-op when not attached.
+    #[allow(dead_code)]
     pub fn update(&mut self, now: &NowPlaying) {
+        self.update_fields(&now.md5, &now.title, &now.artist, now.playing);
+    }
+
+    /// Publishes the current track to the OS without allocating when unchanged.
+    pub fn update_fields(&mut self, md5: &str, title: &str, artist: &str, playing: bool) {
         let Some(controls) = self.inner.as_mut() else {
             return;
         };
-        let key = format!("{}|{}|{}|{}", now.md5, now.title, now.artist, now.playing);
-        if key == self.last_key {
+        if self.last_playing == Some(playing)
+            && self.last_md5 == md5
+            && self.last_title == title
+            && self.last_artist == artist
+        {
             return;
         }
-        self.last_key = key;
+        self.last_md5.clear();
+        self.last_md5.push_str(md5);
+        self.last_title.clear();
+        self.last_title.push_str(title);
+        self.last_artist.clear();
+        self.last_artist.push_str(artist);
+        self.last_playing = Some(playing);
 
-        let title = if now.title.is_empty() {
+        let title = if title.is_empty() {
             "SidCraft"
         } else {
-            now.title.as_str()
+            title
         };
-        let artist = if now.artist.is_empty() {
+        let artist = if artist.is_empty() {
             "Unknown artist"
         } else {
-            now.artist.as_str()
+            artist
         };
 
         let _ = controls.set_metadata(MediaMetadata {
@@ -177,7 +198,7 @@ impl MediaSession {
             ..Default::default()
         });
 
-        let playback = if now.playing {
+        let playback = if playing {
             MediaPlayback::Playing { progress: None }
         } else {
             MediaPlayback::Paused { progress: None }
@@ -191,7 +212,10 @@ impl MediaSession {
         if let Some(mut controls) = self.inner.take() {
             let _ = controls.detach();
         }
-        self.last_key.clear();
+        self.last_md5.clear();
+        self.last_title.clear();
+        self.last_artist.clear();
+        self.last_playing = None;
     }
 }
 

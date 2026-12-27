@@ -275,7 +275,7 @@ impl SidChip {
 /// Hosts 64KB RAM, 1-3 SID chips, CIA1 (Timer A + ICR), VIC-II (raster IRQ), CIA2 registers,
 /// an 8KB KERNAL stub, and `$00/$01` HIRAM banking.
 pub struct C64Memory {
-    ram: Box<[u8]>,
+    ram: Box<[u8; RAM_SIZE]>,
     pub sids: Vec<SidChip>,
     pub cia1: Cia1,
     pub cia2: Cia,
@@ -301,7 +301,10 @@ impl C64Memory {
     /// Creates memory with a single SID chip at `$D400` and C64 default banking.
     pub fn new(chip_model: ChipModel) -> Self {
         let mut mem = Self {
-            ram: vec![0; RAM_SIZE].into_boxed_slice(),
+            ram: vec![0; RAM_SIZE]
+                .into_boxed_slice()
+                .try_into()
+                .expect("RAM slice length matches RAM_SIZE"),
             sids: vec![SidChip::new(chip_model, PRIMARY_SID_ADDRESS)],
             cia1: Cia1::new(),
             cia2: Cia::new_stopped(),
@@ -408,9 +411,18 @@ impl C64Memory {
         self.watch = mode;
     }
 
+    /// Current memory write observation mode.
+    #[inline]
+    pub const fn watch_mode(&self) -> WatchMode {
+        self.watch
+    }
+
     /// Reports a write to the visualiser sink without ever blocking the CPU.
     #[inline]
     fn observe_write(&self, addr: u16, val: u8) {
+        if self.watch == WatchMode::Off {
+            return;
+        }
         let Some(tx) = &self.write_tx else {
             return;
         };

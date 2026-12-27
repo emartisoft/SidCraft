@@ -1380,6 +1380,7 @@ impl SidcraftApp {
         let mut acknowledged = false;
         let mut cancel_requested = false;
         let mut open_folder = None;
+        let mut open_ffmpeg_docs = false;
 
         egui::Window::new(title)
             .collapsible(false)
@@ -1503,6 +1504,17 @@ impl SidcraftApp {
                                         );
                                     }
                                 });
+
+                            let ffmpeg_failed = report.failures.iter().any(|failure| {
+                                failure.error.to_ascii_lowercase().contains("ffmpeg")
+                            });
+                            if ffmpeg_failed {
+                                ui.add_space(8.0);
+                                if ghost_button(ui, &t, "View FFmpeg installation guide").clicked()
+                                {
+                                    open_ffmpeg_docs = true;
+                                }
+                            }
                         }
 
                         ui.add_space(10.0);
@@ -1526,6 +1538,9 @@ impl SidcraftApp {
             && let Err(error) = crate::update::open_path(&dir)
         {
             self.set_status(format!("Could not open export folder: {error}"));
+        }
+        if open_ffmpeg_docs {
+            open_url(FFMPEG_DOCS_URL);
         }
         // A running job cannot be dismissed: the dialog reappears until it ends.
         if acknowledged || (!open && !running) {

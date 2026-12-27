@@ -24,6 +24,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -323,6 +324,8 @@ pub struct DjMixer {
     music_volume: f32,
     /// A Settings preview is heard even when the SID player is paused.
     preview: bool,
+    /// Lock-free flag so the audio callback skips buffer copies when silent.
+    speaking: Arc<AtomicBool>,
 }
 
 impl DjMixer {
@@ -332,7 +335,13 @@ impl DjMixer {
             pos: 0,
             music_volume: DEFAULT_MUSIC_VOLUME_DURING_TALK,
             preview: false,
+            speaking: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Lock-free handle indicating whether a DJ clip is currently queued.
+    pub fn speaking_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.speaking)
     }
 
     /// Wraps a mixer in the `Arc<Mutex<_>>` shared by the controller and the
@@ -352,9 +361,11 @@ impl DjMixer {
     }
 
     fn start_clip(&mut self, clip: Vec<f32>, preview: bool) {
+        let has_samples = !clip.is_empty();
         self.clip = clip;
         self.pos = 0;
         self.preview = preview;
+        self.speaking.store(has_samples, Ordering::Release);
     }
 
     /// Stops the current clip immediately.
@@ -362,6 +373,7 @@ impl DjMixer {
         self.clip.clear();
         self.pos = 0;
         self.preview = false;
+        self.speaking.store(false, Ordering::Release);
     }
 
     /// True while a clip is still being mixed.
@@ -488,6 +500,14 @@ impl DjController {
     /// Mixer handle for the cpal callback.
     pub fn mixer(&self) -> Arc<Mutex<DjMixer>> {
         Arc::clone(&self.mixer)
+    }
+
+    /// Lock-free flag indicating whether a DJ clip is currently queued.
+    pub fn speaking_flag(&self) -> Arc<AtomicBool> {
+        self.mixer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .speaking_flag()
     }
 
     pub fn enabled(&self) -> bool {

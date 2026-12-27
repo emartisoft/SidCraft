@@ -80,7 +80,7 @@ impl SidcraftApp {
         Rect::from_min_max(rect.min + vec2(14.0, 46.0), rect.max - vec2(14.0, 34.0))
     }
 
-    pub(super) fn paint_scope(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+    pub(super) fn paint_scope(&mut self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
         let inner = self.display_chrome(ui, t, rect, compact);
         let painter = ui.painter();
         for i in 1..4 {
@@ -100,6 +100,7 @@ impl SidcraftApp {
 
         let voices = self.voice_scopes.voice_count().max(1);
         let row_h = inner.height() / voices as f32;
+        let max_points = (inner.width().max(2.0) as usize).min(256);
         for (idx, samples) in self.voice_scopes.samples.iter().enumerate() {
             let color = t.voice(idx);
             let base_y = inner.top() + row_h * (idx as f32 + 0.5);
@@ -107,14 +108,22 @@ impl SidcraftApp {
                 [pos2(inner.left(), base_y), pos2(inner.right(), base_y)],
                 Stroke::new(1.0_f32, color.gamma_multiply(0.16)),
             );
-            let count = samples.len().min(inner.width().max(2.0) as usize).max(2);
-            let mut points = Vec::with_capacity(count);
-            for (i, &sample) in samples.iter().take(count).enumerate() {
-                let x = inner.left() + (i as f32 / (count - 1) as f32) * inner.width();
-                let y = base_y - (sample.clamp(0.0, 1.0) - 0.5) * (row_h * 0.78);
-                points.push(pos2(x, y));
+            let n = samples.len();
+            if n >= 2 {
+                let count = n.min(max_points).max(2);
+                self.viz_points_scratch.clear();
+                self.viz_points_scratch.reserve(count);
+                for i in 0..count {
+                    let src = i * (n - 1) / (count - 1);
+                    let x = inner.left() + (i as f32 / (count - 1) as f32) * inner.width();
+                    let y = base_y - (samples[src].clamp(0.0, 1.0) - 0.5) * (row_h * 0.78);
+                    self.viz_points_scratch.push(pos2(x, y));
+                }
+                painter.add(egui::Shape::line(
+                    self.viz_points_scratch.clone(),
+                    Stroke::new(1.4_f32, color),
+                ));
             }
-            painter.add(egui::Shape::line(points, Stroke::new(1.4_f32, color)));
             painter.text(
                 pos2(inner.left() + 2.0, base_y),
                 Align2::LEFT_CENTER,
@@ -240,7 +249,13 @@ impl SidcraftApp {
         let rows = bands.div_ceil(step);
 
         if self.spectrogram_dirty || self.spectrogram_texture.is_none() {
-            let mut pixels = vec![Color32::TRANSPARENT; SPECTROGRAM_COLUMNS * rows];
+            let total = SPECTROGRAM_COLUMNS * rows;
+            if self.spectrogram_rows != rows || self.spectrogram_pixels.len() != total {
+                self.spectrogram_pixels.resize(total, Color32::TRANSPARENT);
+                self.spectrogram_rows = rows;
+            } else {
+                self.spectrogram_pixels.fill(Color32::TRANSPARENT);
+            }
             let x_offset = SPECTROGRAM_COLUMNS.saturating_sub(columns);
             for (c, column) in self.spectrogram.columns.iter().enumerate() {
                 let x = x_offset + c;
@@ -256,13 +271,14 @@ impl SidcraftApp {
                     let value = column[lo..hi].iter().copied().fold(0.0_f32, f32::max);
                     // Image row 0 is at the top (highest frequency).
                     let y = rows - 1 - row;
-                    pixels[y * SPECTROGRAM_COLUMNS + x] = heat_color(value);
+                    self.spectrogram_pixels[y * SPECTROGRAM_COLUMNS + x] = heat_color(value);
                 }
             }
             let image = egui::ColorImage {
                 size: [SPECTROGRAM_COLUMNS, rows],
-                pixels,
+                pixels: std::mem::take(&mut self.spectrogram_pixels),
             };
+            let pixels_back = image.pixels.clone();
             match &mut self.spectrogram_texture {
                 Some(tex) => tex.set(image, egui::TextureOptions::LINEAR),
                 None => {
@@ -273,6 +289,7 @@ impl SidcraftApp {
                     ));
                 }
             }
+            self.spectrogram_pixels = pixels_back;
             self.spectrogram_dirty = false;
         }
 
@@ -293,7 +310,7 @@ impl SidcraftApp {
         );
     }
 
-    pub(super) fn paint_oscilloscope(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+    pub(super) fn paint_oscilloscope(&mut self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
         let inner = self.display_chrome(ui, t, rect, compact);
         let painter = ui.painter();
 
@@ -342,20 +359,27 @@ impl SidcraftApp {
         let window = (self.sample_rate as usize / 40)
             .min(samples.len() - start)
             .max(2);
-        let end = start + window;
-        let visible = end - start;
+        // Decimate to display pixel width to keep GPU line tessellation minimal.
+        let count = window.min(inner.width().max(2.0) as usize).max(2);
         let color = t.accent;
-        let mut points = Vec::with_capacity(visible);
-        for (i, &sample) in samples[start..end].iter().enumerate() {
-            let x = inner.left() + (i as f32 / (visible - 1) as f32) * inner.width();
-            let y = inner.center().y - sample.clamp(-1.0, 1.0) * inner.height() * 0.46;
-            points.push(pos2(x, y));
+        let center_y = inner.center().y;
+        let scale_y = inner.height() * 0.46;
+        self.viz_points_scratch.clear();
+        self.viz_points_scratch.reserve(count);
+        for i in 0..count {
+            let src = start + i * (window - 1) / (count - 1);
+            let x = inner.left() + (i as f32 / (count - 1) as f32) * inner.width();
+            let y = center_y - samples[src].clamp(-1.0, 1.0) * scale_y;
+            self.viz_points_scratch.push(pos2(x, y));
         }
         painter.add(egui::Shape::line(
-            points.clone(),
+            self.viz_points_scratch.clone(),
             Stroke::new(3.0_f32, color.gamma_multiply(0.22)),
         ));
-        painter.add(egui::Shape::line(points, Stroke::new(1.3_f32, color)));
+        painter.add(egui::Shape::line(
+            self.viz_points_scratch.clone(),
+            Stroke::new(1.3_f32, color),
+        ));
     }
 
     pub(super) fn paint_piano_roll(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
@@ -503,37 +527,62 @@ impl SidcraftApp {
             );
         }
 
-        let steps = curve.width().max(2.0) as usize;
+        let steps = curve.width().max(2.0).min(256.0) as usize;
         if self.filter_curve_grid_width != steps {
             self.filter_curve_grid = build_filter_curve_grid(steps);
             self.filter_curve_grid_width = steps;
+            self.filter_curve_cache.clear();
         }
+        if self.filter_curve_cache.len() != infos.len() {
+            self.filter_curve_cache.resize(
+                infos.len(),
+                ((u16::MAX, 0, false, false, false, 0, 0), Vec::new()),
+            );
+        }
+        let curve_key_size = ((curve.left().round() as u32) << 16)
+            ^ (curve.top().round() as u32)
+            ^ (curve.width().round() as u32).rotate_left(8)
+            ^ (curve.height().round() as u32).rotate_left(16);
         for (index, info) in infos.iter().enumerate() {
-            let q = 0.7 + f32::from(info.resonance) * 0.55;
+            let cache_key = (
+                info.cutoff,
+                info.resonance,
+                info.lowpass,
+                info.bandpass,
+                info.highpass,
+                curve_key_size,
+                steps,
+            );
+            let (cached_key, cached_points) = &mut self.filter_curve_cache[index];
             let cutoff = info.cutoff_hz.clamp(f_min, f_max);
-            let mut points = Vec::with_capacity(steps);
-            for &(frac, freq) in &self.filter_curve_grid {
-                let r = freq / cutoff;
-                let denom = ((1.0 - r * r).powi(2) + (r / q).powi(2))
-                    .sqrt()
-                    .max(1e-6);
-                let mut magnitude = 0.0;
-                if info.lowpass {
-                    magnitude += 1.0 / denom;
+            if *cached_key != cache_key || cached_points.len() != steps {
+                let q = 0.7 + f32::from(info.resonance) * 0.55;
+                cached_points.clear();
+                cached_points.reserve(steps);
+                for &(frac, freq) in &self.filter_curve_grid {
+                    let r = freq / cutoff;
+                    let denom = ((1.0 - r * r).powi(2) + (r / q).powi(2))
+                        .sqrt()
+                        .max(1e-6);
+                    let mut magnitude = 0.0;
+                    if info.lowpass {
+                        magnitude += 1.0 / denom;
+                    }
+                    if info.bandpass {
+                        magnitude += (r / q) / denom;
+                    }
+                    if info.highpass {
+                        magnitude += r * r / denom;
+                    }
+                    let db = 20.0 * magnitude.max(1e-6).log10();
+                    let y = curve.bottom()
+                        - ((db + 36.0) / 48.0).clamp(0.0, 1.0) * curve.height();
+                    cached_points.push(pos2(curve.left() + frac * curve.width(), y));
                 }
-                if info.bandpass {
-                    magnitude += (r / q) / denom;
-                }
-                if info.highpass {
-                    magnitude += r * r / denom;
-                }
-                let db = 20.0 * magnitude.max(1e-6).log10();
-                let y = curve.bottom()
-                    - ((db + 36.0) / 48.0).clamp(0.0, 1.0) * curve.height();
-                points.push(pos2(curve.left() + frac * curve.width(), y));
+                *cached_key = cache_key;
             }
             painter.add(egui::Shape::line(
-                points,
+                cached_points.clone(),
                 Stroke::new(1.8_f32, t.voice(index)),
             ));
             let marker = curve.left()
@@ -654,13 +703,11 @@ impl SidcraftApp {
         }
     }
 
-    pub(super) fn paint_adsr(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+    pub(super) fn paint_adsr(&mut self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
         let inner = self.display_chrome(ui, t, rect, compact);
         let painter = ui.painter();
 
-        let curves = &self.envelope_curves;
-        let states = &self.envelope_states;
-        if curves.is_empty() {
+        if self.envelope_curves.is_empty() {
             painter.text(
                 inner.center(),
                 Align2::CENTER_CENTER,
@@ -671,9 +718,11 @@ impl SidcraftApp {
             return;
         }
 
-        let voices = curves.len();
+        let voices = self.envelope_curves.len();
         let row_h = inner.height() / voices as f32;
-        for (voice, samples) in curves.iter().enumerate() {
+        let max_px = inner.width().max(2.0) as usize;
+        for voice in 0..voices {
+            let samples = &self.envelope_curves[voice];
             let base_y = inner.top() + row_h * (voice as f32 + 0.5);
             let color = t.voice(voice);
             painter.line_segment(
@@ -688,8 +737,10 @@ impl SidcraftApp {
                 color.gamma_multiply(0.75),
             );
 
-            let state_history = states.get(voice);
+            let state_history = self.envelope_states.get(voice);
             let count = samples.len();
+            let stride = (count / max_px).max(1);
+            let denom = (count.saturating_sub(1)).max(1) as f32;
             let mut i = 0;
             while i < count {
                 let stage = state_history
@@ -707,19 +758,24 @@ impl SidcraftApp {
                     }
                     j += 1;
                 }
-                let mut points = Vec::with_capacity(j - i + 1);
-                for k in i..j {
-                    let x = inner.left()
-                        + inner.width() * k as f32 / (count.saturating_sub(1)).max(1) as f32;
+                self.viz_points_scratch.clear();
+                let mut k = i;
+                while k < j {
+                    let x = inner.left() + inner.width() * k as f32 / denom;
                     let y = base_y - (samples[k].clamp(0.0, 1.0) - 0.5) * (row_h * 0.78);
-                    points.push(pos2(x, y));
+                    self.viz_points_scratch.push(pos2(x, y));
+                    if k + stride >= j && k + 1 < j {
+                        k = j - 1;
+                    } else {
+                        k += stride;
+                    }
                 }
-                if points.len() >= 2 {
+                if self.viz_points_scratch.len() >= 2 {
                     painter.add(egui::Shape::line(
-                        points,
+                        self.viz_points_scratch.clone(),
                         Stroke::new(1.3_f32, stage_color(stage)),
                     ));
-                } else if let Some(point) = points.first() {
+                } else if let Some(point) = self.viz_points_scratch.first() {
                     painter.circle_filled(*point, 1.2, stage_color(stage));
                 }
                 i = j;
@@ -774,34 +830,67 @@ impl SidcraftApp {
         );
     }
 
-    pub(super) fn paint_plasma(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+    pub(super) fn paint_plasma(&mut self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
         let inner = self.display_chrome(ui, t, rect, compact);
         let painter = ui.painter();
         let palette = c64_palette();
         let time = ui.input(|i| i.time) as f32 * 1.6;
         let step = if compact { 8.0 } else { 6.0 };
-        let mut shapes = Vec::new();
-        let mut y = inner.top();
-        while y < inner.bottom() {
-            let mut x = inner.left();
-            while x < inner.right() {
-                let fx = (x - inner.left()) * 0.045;
-                let fy = (y - inner.top()) * 0.06;
-                let value = (fx + time).sin()
-                    + (fy - time * 1.2).sin()
-                    + ((fx + fy) * 0.7 + time * 0.6).sin();
-                let index = (((value + 3.0) / 6.0) * (palette.len() - 1) as f32)
-                    .clamp(0.0, (palette.len() - 1) as f32) as usize;
-                shapes.push(egui::Shape::rect_filled(
-                    Rect::from_min_max(pos2(x, y), pos2(x + step, y + step)),
-                    CornerRadius::ZERO,
-                    palette[index],
-                ));
-                x += step;
-            }
-            y += step;
+        let cols = ((inner.width() / step).ceil() as usize).clamp(1, 160);
+        let rows = ((inner.height() / step).ceil() as usize).clamp(1, 96);
+        let total = cols * rows;
+        if self.plasma_pixels.len() != total {
+            self.plasma_pixels.resize(total, palette[0]);
         }
-        painter.extend(shapes);
+
+        // Precompute separable sine terms per axis instead of 3× sin() per cell.
+        let mut sin_x = [0.0_f32; 160];
+        let mut sin_y = [0.0_f32; 96];
+        let mut phase_x = [0.0_f32; 160];
+        for c in 0..cols {
+            let fx = c as f32 * step * 0.045;
+            sin_x[c] = (fx + time).sin();
+            phase_x[c] = fx * 0.7 + time * 0.6;
+        }
+        for r in 0..rows {
+            let fy = r as f32 * step * 0.06;
+            sin_y[r] = (fy - time * 1.2).sin();
+        }
+        let max_idx = (palette.len() - 1) as f32;
+        for r in 0..rows {
+            let fy_diag = r as f32 * step * 0.06 * 0.7;
+            let sy = sin_y[r];
+            let row_base = r * cols;
+            for c in 0..cols {
+                let value = sin_x[c] + sy + (phase_x[c] + fy_diag).sin();
+                let index = (((value + 3.0) / 6.0) * max_idx).clamp(0.0, max_idx) as usize;
+                self.plasma_pixels[row_base + c] = palette[index];
+            }
+        }
+        let image = egui::ColorImage {
+            size: [cols, rows],
+            pixels: std::mem::take(&mut self.plasma_pixels),
+        };
+        let pixels_back = image.pixels.clone();
+        match &mut self.plasma_texture {
+            Some(tex) => tex.set(image, egui::TextureOptions::NEAREST),
+            None => {
+                self.plasma_texture = Some(ui.ctx().load_texture(
+                    "sidcraft_plasma",
+                    image,
+                    egui::TextureOptions::NEAREST,
+                ));
+            }
+        }
+        self.plasma_pixels = pixels_back;
+        if let Some(tex) = &self.plasma_texture {
+            painter.image(
+                tex.id(),
+                inner,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
     }
 
     pub(super) fn paint_starfield(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
@@ -843,30 +932,32 @@ impl SidcraftApp {
         );
     }
 
-    pub(super) fn paint_checkerboard(&self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
+    pub(super) fn paint_checkerboard(&mut self, ui: &egui::Ui, t: &Tokens, rect: Rect, compact: bool) {
         let inner = self.display_chrome(ui, t, rect, compact);
         let painter = ui.painter();
         let palette = c64_palette();
         let time = ui.input(|i| i.time) as f32;
         let cell = if compact { 18.0 } else { 24.0 };
-        let scroll = (time * 26.0) % (cell * 2.0);
-        let rows = (inner.height() / cell).ceil() as usize + 2;
-        let cols = (inner.width() / cell).ceil() as usize + 2;
-        for row in 0..rows {
-            for col in 0..cols {
-                let dark = (row + col) % 2 == 0;
-                let color = if dark { palette[6] } else { palette[14] };
-                let x0 = inner.left() + col as f32 * cell - scroll;
-                let y0 = inner.top() + row as f32 * cell - scroll;
-                let square = Rect::from_min_max(
-                    pos2(x0.max(inner.left()), y0.max(inner.top())),
-                    pos2((x0 + cell).min(inner.right()), (y0 + cell).min(inner.bottom())),
-                );
-                if square.width() > 0.0 && square.height() > 0.0 {
-                    painter.rect_filled(square, CornerRadius::ZERO, color);
-                }
-            }
-        }
+        let period = cell * 2.0;
+        let scroll = (time * 26.0) % period;
+        let tex = self.checker_texture.get_or_insert_with(|| {
+            let image = egui::ColorImage {
+                size: [2, 2],
+                pixels: vec![palette[6], palette[14], palette[14], palette[6]],
+            };
+            ui.ctx().load_texture(
+                "sidcraft_checkerboard",
+                image,
+                egui::TextureOptions::NEAREST_REPEAT,
+            )
+        });
+        let u0 = scroll / period;
+        let v0 = scroll / period;
+        let uv = Rect::from_min_max(
+            pos2(u0, v0),
+            pos2(u0 + inner.width() / period, v0 + inner.height() / period),
+        );
+        painter.image(tex.id(), inner, uv, Color32::WHITE);
         painter.text(
             pos2(inner.center().x, inner.bottom() - 3.0),
             Align2::CENTER_BOTTOM,

@@ -244,6 +244,15 @@ async fn handle_ws_connection(
     theme: ThemeSignal,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    struct WsClientGuard(PlayerHandle);
+    impl Drop for WsClientGuard {
+        fn drop(&mut self) {
+            self.0.remove_ws_client();
+        }
+    }
+    player.add_ws_client();
+    let _ws_guard = WsClientGuard(player.clone());
+
     // tracing::info!(%_peer, "Control WebSocket connected");
     let mut state_rx = player.state_rx.clone();
     let mut bucket = TokenBucket::new();
